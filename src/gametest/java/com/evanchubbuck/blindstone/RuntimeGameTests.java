@@ -79,7 +79,7 @@ public final class RuntimeGameTests {
         try (var fixture = new Fixture(helper)) {
             var calls = new AtomicInteger();
             var chunk = fixture.player.chunkPosition();
-            fixture.connection.send(new ClientboundBlockUpdatePacket(new BlockPos(0, 20, 0), Blocks.DIAMOND_ORE.defaultBlockState()),
+            fixture.connection.send(new ClientboundBlockUpdatePacket(new BlockPos(0, 320, 0), Blocks.AIR.defaultBlockState()),
                     f -> { if (f.isSuccess()) calls.incrementAndGet(); }, false);
             fixture.connection.send(new net.minecraft.network.protocol.game.ClientboundLightUpdatePacket(chunk.x(), chunk.z(),
                     com.evanchubbuck.blindstone.network.PacketFilter.darkLight(helper.getLevel())),
@@ -117,7 +117,7 @@ public final class RuntimeGameTests {
             fixture.runtime.reload();
             helper.assertTrue(calls.get() == 0, "Reload must retain rather than prematurely complete deferred callbacks");
             for (int i = 0; i < 200 && calls.get() == 0; i++) {
-                fixture.runtime.beginTick(); fixture.runtime.refresh(helper.getLevel()); fixture.take();
+                fixture.runtime.beginTick(); fixture.runtime.refresh(helper.getLevel()); fixture.take(); LightWorkers.betweenTicks();
             }
             helper.assertTrue(calls.get() == 1 && succeeded.get(), "Reloaded coherent publication must complete exactly once");
             fixture.runtime.remove(fixture.player); fixture.take();
@@ -143,7 +143,7 @@ public final class RuntimeGameTests {
 
     @GameTest
     public void asynchronousUnprotectedWorldSendIsExplicitlyUnsupported(GameTestHelper helper) throws Exception {
-        try (var fixture = new Fixture(helper, helper.getLevel().getServer().getLevel(net.minecraft.world.level.Level.NETHER))) {
+        try (var fixture = new Fixture(helper, helper.getLevel().getServer().getLevel(net.minecraft.world.level.Level.END))) {
             var failed = new AtomicBoolean();
             var worker = new Thread(() -> fixture.connection.send(new ClientboundBlockUpdatePacket(new BlockPos(0, 20, 0),
                     Blocks.DIAMOND_ORE.defaultBlockState()), f -> failed.set(!f.isSuccess())));
@@ -174,7 +174,7 @@ public final class RuntimeGameTests {
             var chest = new ChestBlockEntity(pos, Blocks.CHEST.defaultBlockState());
             chest.setLevel(helper.getLevel());
             var calls = new AtomicInteger();
-            fixture.connection.send(new ClientboundBlockUpdatePacket(pos, Blocks.DIAMOND_ORE.defaultBlockState()),
+            fixture.connection.send(new ClientboundBlockUpdatePacket(pos.atY(320), Blocks.AIR.defaultBlockState()),
                     f -> { if (f.isSuccess()) calls.incrementAndGet(); }, false);
             fixture.connection.send(ClientboundBlockEntityDataPacket.create(chest),
                     f -> { if (f.isSuccess()) calls.incrementAndGet(); }, true);
@@ -304,6 +304,7 @@ public final class RuntimeGameTests {
                 for (int i = 0; i < 128; i++) {
                     runtime.beginTick();
                     runtime.refresh(helper.getLevel());
+                    LightWorkers.betweenTicks();
                     sent += fixture.take().stream().filter(packet -> packet instanceof ClientboundLevelChunkWithLightPacket).count();
                     helper.assertTrue(fixture.connection.isConnected(), "Bounded sight jobs must keep the movement-safe test viewer connected");
                 }
@@ -326,9 +327,14 @@ public final class RuntimeGameTests {
             fixture.player.connection.send(source);
             fixture.connection.send(source);
             var packets = fixture.take();
-            helper.assertTrue(packets.size() == 2, "Both send routes must reach the transformed boundary");
-            for (Object packet : packets) helper.assertTrue(packet instanceof ClientboundBlockUpdatePacket update
-                    && update.getBlockState().is(Blocks.STONE), "Concealed direct updates must preserve fake terrain");
+            helper.assertTrue(packets.isEmpty() && fixture.connection.isConnected(),
+                    "Neither direct nor listener updates should reveal distant positions");
+            var near = fixture.player.blockPosition().east();
+            fixture.connection.send(new ClientboundBlockUpdatePacket(near, Blocks.DIAMOND_ORE.defaultBlockState()));
+            var correction = fixture.take();
+            helper.assertTrue(correction.size() == 1 && correction.getFirst() instanceof ClientboundBlockUpdatePacket update
+                    && update.getPos().equals(near) && update.getBlockState().is(Blocks.STONE),
+                    "Nearby predictions still receive the correct replacement");
             helper.assertTrue(source.getBlockState().is(Blocks.DIAMOND_ORE), "Shared original packet must be unchanged");
         }
         helper.succeed();
@@ -341,11 +347,8 @@ public final class RuntimeGameTests {
             fixture.connection.send(new ClientboundBundlePacket(List.of(new ClientboundBundlePacket(List.of(
                     new ClientboundBlockUpdatePacket(hidden, Blocks.CHEST.defaultBlockState()))))));
             var packets = fixture.take();
-            helper.assertTrue(packets.size() == 1 && packets.getFirst() instanceof ClientboundBundlePacket,
-                    "Filtered wrapper must remain a game bundle");
-            var bundle = (ClientboundBundlePacket) packets.getFirst();
-            for (var packet : bundle.subPackets()) helper.assertTrue(packet instanceof ClientboundBlockUpdatePacket update
-                    && update.getBlockState().is(Blocks.STONE), "Nested hidden state cannot reach the wire");
+            helper.assertTrue(packets.isEmpty() && fixture.connection.isConnected(),
+                    "Hidden-only nested bundle must leave no update on the wire");
         }
         helper.succeed();
     }
@@ -373,7 +376,7 @@ public final class RuntimeGameTests {
             fixture.connection.send(packet);
             List<Object> output = new ArrayList<>();
             for(int i=0;i<200&&output.isEmpty();i++) {
-                fixture.runtime.beginTick();fixture.runtime.refresh(helper.getLevel());output.addAll(fixture.take());
+                fixture.runtime.beginTick();fixture.runtime.refresh(helper.getLevel());output.addAll(fixture.take());LightWorkers.betweenTicks();
             }
             helper.assertTrue(output.size() == 1 && output.getFirst() instanceof ClientboundLevelChunkWithLightPacket,
                     "Full chunks must pass through the actual Connection hook");
@@ -434,7 +437,7 @@ public final class RuntimeGameTests {
 
         @Override public void close() {
             runtime.remove(player);
-            player.discard();
+            TestPlayers.discard(player);
             channel.finishAndReleaseAll();
         }
     }

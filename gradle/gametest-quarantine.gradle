@@ -1,0 +1,10 @@
+// Only the isolated test server and the protocol metadata extractor may run.
+// Refuse other JavaExec tasks before graph actions, including runSmoke.
+gradle.taskGraph.whenReady { graph ->
+    graph.allTasks.findAll { it instanceof JavaExec }.each { task ->
+        if (!(task.path in [':runGametest', ':prepareAdmission']) ||
+                task.javaLauncher.get().executablePath.asFile != rootProject.file('scripts/gametest_java_boundary.py')) {
+            throw new GradleException('Minecraft launch quarantined: a guarded test launcher is required.')
+        }
+    }
+}

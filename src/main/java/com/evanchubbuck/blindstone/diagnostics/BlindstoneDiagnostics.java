@@ -39,6 +39,9 @@ public final class BlindstoneDiagnostics {
     private final EnumMap<Subsystem, EnumMap<Failure, Long>> failures = new EnumMap<>(Subsystem.class);
     private final EnumMap<Counter, Long> counters = new EnumMap<>(Counter.class);
     private final EnumMap<Timing, TimingAggregate> timings = new EnumMap<>(Timing.class);
+    // Match the 100-tick server query window. Sort a copy only when an operator requests a report.
+    private final long[] recentTicks = new long[100];
+    private int nextTick;
     private Activation activation = Activation.DEVELOPMENT_ONLY;
     private int activeViewers;
     private int trackedChunks;
@@ -73,6 +76,10 @@ public final class BlindstoneDiagnostics {
     public synchronized void timing(Timing timing, long nanos) {
         if (nanos < 0) throw new IllegalArgumentException("Timing cannot be negative");
         var value = timings.get(timing);
+        if (timing == Timing.TICK_WORK) {
+            recentTicks[nextTick] = nanos;
+            nextTick = (nextTick + 1) % recentTicks.length;
+        }
         value.samples = add(value.samples, 1);
         value.totalNanos = add(value.totalNanos, nanos);
         value.maxNanos = Math.max(value.maxNanos, nanos);
@@ -117,7 +124,16 @@ public final class BlindstoneDiagnostics {
         report.add("coverage", gson.toJsonTree(paths));
         report.add("failureCounts", gson.toJsonTree(failures));
         report.add("counters", gson.toJsonTree(counters));
-        report.add("timings", gson.toJsonTree(timings));
+        var aggregates = gson.toJsonTree(timings).getAsJsonObject();
+        int count = (int) Math.min(recentTicks.length, timings.get(Timing.TICK_WORK).samples);
+        if (count > 0) {
+            long[] sorted = java.util.Arrays.copyOf(recentTicks, count);
+            java.util.Arrays.sort(sorted);
+            var ticks = aggregates.getAsJsonObject(Timing.TICK_WORK.name());
+            ticks.addProperty("recentSamples", count);
+            ticks.addProperty("recentP95Nanos", sorted[(95 * count - 1) / 100]);
+        }
+        report.add("timings", aggregates);
         return gson.toJson(report) + "\n";
     }
 

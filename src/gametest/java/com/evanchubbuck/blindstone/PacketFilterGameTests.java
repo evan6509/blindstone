@@ -123,6 +123,94 @@ public final class PacketFilterGameTests {
         helper.succeed();
     }
 
+    /** Production skips the boundary rebuild for edits below a column's top anchor. */
+    @GameTest
+    public void ordinaryEditsKeepCachedTerrainEqualToAFullRescan(GameTestHelper helper) {
+        var level = helper.getLevel();
+        var base = helper.absolutePos(BlockPos.ZERO);
+        var chunk = level.getChunkAt(base);
+        var random = new java.util.Random(7);
+        var states = java.util.List.of(Blocks.AIR, Blocks.STONE, Blocks.GLASS, Blocks.OAK_PLANKS, Blocks.DIRT, Blocks.GLOWSTONE);
+        var previous = new java.util.LinkedHashMap<BlockPos, net.minecraft.world.level.block.state.BlockState>();
+        int moved = 0;
+        try {
+            for (int n = 0; n < 160; n++) {
+                int x = chunk.getPos().getMinBlockX() + random.nextInt(4), z = chunk.getPos().getMinBlockZ() + random.nextInt(4);
+                int top = TerrainBoundary.rawSurface(chunk, x, z);
+                var before = TerrainBoundary.snapshot(chunk);
+                var pos = new BlockPos(x, Math.clamp(top + random.nextInt(7) - 3, level.getMinY(), level.getMaxY()), z);
+                previous.putIfAbsent(pos, level.getBlockState(pos));
+                level.setBlock(pos, states.get(random.nextInt(states.size())).defaultBlockState(), 2);
+                var cached = TerrainBoundary.snapshot(chunk);
+                for (int dz = 0; dz < 16; dz++) for (int dx = 0; dx < 16; dx++) TerrainBoundary.invalidate(chunk, dx, dz);
+                helper.assertTrue(java.util.Arrays.equals(cached, TerrainBoundary.snapshot(chunk)), "Cached terrain must match a full rescan after " + pos);
+                if (!java.util.Arrays.equals(before, cached)) moved++;
+            }
+        } finally { previous.forEach((pos, state) -> level.setBlock(pos, state, 2)); }
+        helper.assertTrue(moved > 0, "Fixture must also move real terrain heights");
+        helper.succeed();
+    }
+
+    @GameTest
+    public void terrainColumnsRemainStableAcrossInvalidation(GameTestHelper helper) {
+        var real = mountain(helper.getLevel(), false);
+        var before = TerrainBoundary.columns(real);
+        var copy = TerrainBoundary.snapshot(real);
+        copy[0] = 999;
+        helper.assertTrue(before == TerrainBoundary.columns(real) && before.at(0, 0) == 208,
+                "Jobs may share the same read-only generation");
+        real.getSection(real.getSectionIndex(224)).setBlockState(0, 0, 0, Blocks.STONE.defaultBlockState());
+        TerrainBoundary.invalidate(real, 0, 0);
+        var after = TerrainBoundary.columns(real);
+        helper.assertTrue(after != before && after.at(0, 0) == 224 && after.maximum() == 224
+                        && before.at(0, 0) == 208 && before.maximum() == 208,
+                "A column edit must not mutate the old light job's boundary or extrema");
+        helper.succeed();
+    }
+
+    @GameTest
+    public void horizonPassesMatchDirectNeighborhoodScan(GameTestHelper helper) {
+        var random = new java.util.Random(834115);
+        // Exercise every combination of available cardinal neighbors. Include
+        // negative altitudes, steep drops, detached chunks and unavailable seams.
+        for (int flags = 0; flags < 32; flags++) {
+            int[][] tiles = new int[9][];
+            for (int tile : new int[]{1, 3, 4, 5, 7}) {
+                if (tile != 4 && (flags & (1 << (tile / 2))) == 0) continue;
+                tiles[tile] = random.ints(256, -64, 320).toArray();
+            }
+            int missing = flags < 16 ? 319 : Integer.MIN_VALUE;
+            int[] actual = TerrainBoundary.closeHeights(tiles, missing);
+            int[] dilated = new int[256];
+            for (int i = 0; i < 256; i++) dilated[i] = directWindow(tiles[4], i, true);
+            for (int i = 0; i < 256; i++) {
+                int horizon = Integer.MAX_VALUE;
+                for (Direction direction : Direction.Plane.HORIZONTAL) {
+                    int top = tiles[4][i];
+                    for (int distance = 1; distance <= 16; distance++) {
+                        int x = (i & 15) + direction.getStepX() * distance;
+                        int z = (i >> 4) + direction.getStepZ() * distance;
+                        var tile = tiles[4 + (z >> 4) * 3 + (x >> 4)];
+                        top = Math.max(top, tile == null ? missing : tile[(z & 15) * 16 + (x & 15)]);
+                    }
+                    horizon = Math.min(horizon, top);
+                }
+                int expected = Math.max(directWindow(dilated, i, false), horizon);
+                helper.assertTrue(actual[i] == expected, "Terrain horizon mismatch at column " + i + " flags " + flags);
+            }
+        }
+        helper.succeed();
+    }
+
+    private static int directWindow(int[] heights, int index, boolean maximum) {
+        int value = heights[index];
+        for (int dz = -2; dz <= 2; dz++) for (int dx = -2; dx <= 2; dx++) {
+            int next = heights[16 * Math.clamp((index >> 4) + dz, 0, 15) + Math.clamp((index & 15) + dx, 0, 15)];
+            value = maximum ? Math.max(value, next) : Math.min(value, next);
+        }
+        return value;
+    }
+
     @GameTest
     public void broadMountainOpeningDoesNotPublishConnectedRoom(GameTestHelper helper) {
         var real = mountain(helper.getLevel(), false);
@@ -380,7 +468,7 @@ public final class PacketFilterGameTests {
         var context = context(helper.getLevel(), Set.of(visible));
         var original = new ClientboundBlockUpdatePacket(hidden, Blocks.DIAMOND_ORE.defaultBlockState());
         var filtered = (ClientboundBlockUpdatePacket) PacketFilter.filter(original, context);
-        helper.assertTrue(filtered.getBlockState().is(Blocks.DEEPSLATE), "Negative hidden position uses replacement");
+        helper.assertTrue(filtered == null, "A distant hidden update must omit even its coordinate");
         helper.assertTrue(original.getBlockState().is(Blocks.DIAMOND_ORE), "Shared original is unchanged");
         var allowed = (ClientboundBlockUpdatePacket) PacketFilter.filter(
                 new ClientboundBlockUpdatePacket(visible, Blocks.AIR.defaultBlockState()), context);
@@ -402,8 +490,10 @@ public final class PacketFilterGameTests {
         var safe = (ClientboundSectionBlocksUpdatePacket) PacketFilter.filter(source, context(helper.getLevel(), Set.of(first)));
         Map<BlockPos, net.minecraft.world.level.block.state.BlockState> states = new HashMap<>();
         safe.runUpdates((pos, state) -> states.put(pos.immutable(), state));
-        helper.assertTrue(states.size() == 2 && states.get(first).is(Blocks.CHEST)
-                && states.get(second).is(Blocks.STONE), "Multi update follows exact per-block mask");
+        helper.assertTrue(states.size() == 1 && states.get(first).is(Blocks.CHEST)
+                && !states.containsKey(second), "Multi update follows exact per-block mask");
+        helper.assertTrue(PacketFilter.filter(source, context(helper.getLevel(), Set.of())) == null,
+                "No empty section header may identify an entirely hidden edit");
         helper.succeed();
     }
 
@@ -460,10 +550,7 @@ public final class PacketFilterGameTests {
                 new ClientboundBundlePacket(List.of(new ClientboundBlockUpdatePacket(pos, Blocks.CHEST.defaultBlockState()))),
                 new ClientboundSetEntityMotionPacket(77, new Vec3(1, 2, 3))));
         var result = (ClientboundBundlePacket) PacketFilter.filter(source, context(helper.getLevel(), Set.of()));
-        List<Packet<?>> packets = new ArrayList<>();
-        result.subPackets().forEach(packets::add);
-        helper.assertTrue(packets.size() == 1 && packets.getFirst() instanceof ClientboundBlockUpdatePacket block
-                && block.getBlockState().is(Blocks.STONE), "Nested sensitive packets must be recursively filtered");
+        helper.assertTrue(result == null, "Hidden-only nested bundles must disappear completely");
         helper.succeed();
     }
 

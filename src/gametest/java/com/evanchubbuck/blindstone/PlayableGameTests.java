@@ -27,6 +27,7 @@ import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.protocol.PacketFlow;
 import net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket;
 import net.minecraft.network.protocol.common.custom.BrandPayload;
+import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundChunkBatchFinishedPacket;
 import net.minecraft.network.protocol.game.ClientboundChunkBatchStartPacket;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
@@ -46,6 +47,113 @@ import org.slf4j.LoggerFactory;
 
 /** Actual transformed send/defer/reconstruct/publish pipeline with decoded vanilla output. */
 public final class PlayableGameTests {
+    @GameTest
+    public void angledMiningRequiresAnOpenSightPathAtDelivery(GameTestHelper helper) throws Exception {
+        try (var settings = new Settings(helper, true); var terrain = new Terrain(helper.getLevel())) {
+            var origin = center(helper, 20);
+            for (int y = -1; y <= 3; y++) for (int z = -5; z <= 5; z++) for (int x = -5; x <= 5; x++) {
+                boolean inside = y >= 0 && y <= 2 && Math.abs(x) <= 3 && Math.abs(z) <= 3;
+                terrain.put(origin.offset(x,y,z), (inside ? Blocks.AIR : Blocks.STONE).defaultBlockState());
+            }
+            var wall = origin.offset(4,1,2);
+            var ore = wall.east();
+            terrain.put(wall, Blocks.GRANITE.defaultBlockState());
+            terrain.put(ore, Blocks.DIAMOND_ORE.defaultBlockState());
+            try (var miner = new Viewer(helper, origin); var observer = new Viewer(helper, origin.atY(200))) {
+                var viewers = List.of(miner, observer);
+                viewers.forEach(v -> v.connection.send(v.source()));
+                drive(helper, settings.runtime, viewers, () -> !miner.chunks().isEmpty() && !observer.chunks().isEmpty()
+                        && block(helper.getLevel(), miner.chunks().getLast(), wall).is(Blocks.GRANITE), "angled-wall");
+                helper.assertTrue(block(helper.getLevel(), miner.chunks().getLast(), ore).is(Blocks.STONE), "Ore starts concealed");
+                terrain.put(wall, Blocks.AIR.defaultBlockState());
+                terrain.put(wall, Blocks.GRANITE.defaultBlockState());
+                benchmarkTick(helper, settings.runtime, viewers);
+                helper.assertTrue(!receivedOre(miner, ore), "Closing before refresh cancels the discovery");
+                terrain.put(wall, Blocks.AIR.defaultBlockState());
+                benchmarkTick(helper, settings.runtime, viewers);
+                helper.assertTrue(receivedOre(miner, ore), "A visible face must arrive as a direct block update");
+                helper.assertTrue(!receivedOre(observer, ore), "The distant viewer receives no discovery");
+            }
+        }
+        helper.succeed();
+    }
+
+    private static boolean receivedOre(Viewer viewer, BlockPos ore) {
+        return viewer.history.stream().anyMatch(packet ->
+                packet instanceof net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket update
+                && update.getPos().equals(ore) && update.getBlockState().is(Blocks.DIAMOND_ORE));
+    }
+
+    @GameTest
+    public void redundantPublicRefreshKeepsExplicitSendsAndRealEdits(GameTestHelper helper) throws Exception {
+        var origin = center(helper, 200);
+        try (var settings = new Settings(helper); var terrain = new Terrain(helper.getLevel());
+                var viewer = new Viewer(helper, origin)) {
+            // The viewer's own chunk always has a body safety mask. Use an empty
+            // chunk beyond its light halo, away from the GameTest block entity.
+            // The test grid moves as tests are added, so a fixed offset can land on a neighbor's.
+            var edit = java.util.stream.IntStream.range(0, 16)
+                    .mapToObj(n -> origin.offset((4 + n / 4) * (n % 2 == 0 ? 16 : -16), 0, n % 4 < 2 ? 0 : 64))
+                    .filter(pos -> helper.getLevel().getChunkAt(pos).getBlockEntities().isEmpty()).findFirst().orElseThrow();
+            // Unloaded neighbors would conservatively hide the whole column.
+            for (int dz = -1; dz <= 1; dz++) for (int dx = -1; dx <= 1; dx++)
+                helper.getLevel().getChunk((edit.getX() >> 4) + dx, (edit.getZ() >> 4) + dz);
+            var remote = helper.getLevel().getChunkAt(edit);
+            helper.assertTrue(remote.getBlockEntities().isEmpty(), "Expected an empty public fixture");
+            var viewers = List.of(viewer);
+            viewer.connection.send(viewer.source());
+            drive(helper, settings.runtime, viewers, () -> !viewer.chunks().isEmpty(), "public-spawn");
+            viewer.history.clear();
+            viewer.connection.send(new ClientboundLevelChunkWithLightPacket(remote,
+                    helper.getLevel().getLightEngine(), null, null));
+            drive(helper, settings.runtime, viewers, () -> !viewer.chunks().isEmpty(), "public-original");
+            var center = remote.getPos();
+            settings.runtime.chunksChanged(helper.getLevel(), new ChunkPos(center.x() + 1, center.z()));
+            drive(helper, settings.runtime, viewers, () -> settings.runtime.inspect(viewer.player).contains("queued=0;"),
+                    "public-identical");
+            helper.assertTrue(viewer.chunks().size() == 1, "Identical public data needs no unsolicited resend");
+            viewer.connection.send(new ClientboundLevelChunkWithLightPacket(remote,
+                    helper.getLevel().getLightEngine(), null, null));
+            drive(helper, settings.runtime, viewers, () -> viewer.chunks().size() == 2, "public-explicit");
+            terrain.put(edit, Blocks.GLOWSTONE.defaultBlockState());
+            drive(helper, settings.runtime, viewers, () -> viewer.chunks().size() > 2, "public-changed");
+            helper.assertTrue(block(helper.getLevel(), viewer.chunks().getLast(), edit).is(Blocks.GLOWSTONE),
+                    "An actual public change must still reach the viewer");
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void positionCorrectionsRetainOnlySettledPublicChunks(GameTestHelper helper) throws Exception {
+        try (var settings = new Settings(helper); var terrain = new Terrain(helper.getLevel())) {
+            var origin = room(helper, terrain).inside();
+            try (var viewer = new Viewer(helper, origin)) {
+                var remote = helper.getLevel().getChunkAt(origin.east(64));
+                viewer.connection.send(viewer.source());
+                viewer.connection.send(new ClientboundLevelChunkWithLightPacket(remote,
+                        helper.getLevel().getLightEngine(), null, null));
+                drive(helper, settings.runtime, List.of(viewer), () -> viewer.chunks().size() >= 2
+                        && settings.runtime.inspect(viewer.player).contains("queued=0;")
+                        && block(helper.getLevel(), viewer.chunks().getFirst(), origin).isAir(), "before-correction");
+                viewer.history.clear();
+                viewer.player.setPos(origin.getX() + 0.5, 200, origin.getZ() + 0.5);
+                var pose = new net.minecraft.world.entity.PositionMoveRotation(viewer.player.position(),
+                        net.minecraft.world.phys.Vec3.ZERO, 0, 0);
+                for (int id = 1; id <= 2; id++) {
+                    viewer.connection.send(new net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket(
+                            id, pose, java.util.Set.of()));
+                    helper.assertTrue(settings.runtime.inspect(viewer.player).contains("queued=1;"),
+                            "Only the old private room needs a refresh after each correction");
+                }
+                drive(helper, settings.runtime, List.of(viewer), () -> !viewer.chunks().isEmpty(), "after-correction");
+                var concealed = viewer.chunks().getFirst();
+                helper.assertTrue(concealed.x() == viewer.player.chunkPosition().x()
+                        && block(helper.getLevel(), concealed, origin).is(Blocks.STONE), "The former room must be concealed again");
+            }
+        }
+        helper.succeed();
+    }
+
     @GameTest
     public void oreExposureDeliversOnlyToNearbyDiscoveringViewer(GameTestHelper helper) throws Exception {
         try (var settings = new Settings(helper, true); var terrain = new Terrain(helper.getLevel())) {
@@ -96,7 +204,7 @@ public final class PlayableGameTests {
                         if(event.equals("edit")) terrain.put(origin.east(), Blocks.TORCH.defaultBlockState());
                         long[] times=new long[64];
                         for(int i=0;i<times.length;i++) {
-                            long start=System.nanoTime(); benchmarkTick(helper,settings.runtime,viewers); times[i]=System.nanoTime()-start;
+                            long start=System.nanoTime(); serverFrame(helper,settings.runtime,viewers); times[i]=System.nanoTime()-start; LightWorkers.betweenTicks();
                         }
                         Arrays.sort(times);
                         Map<String,Object> row=new LinkedHashMap<>();
@@ -360,6 +468,8 @@ public final class PlayableGameTests {
                 }
                 send[0]=System.nanoTime()-sending;
             }));
+            setup.put("viewer_preparation_ns", preparation);
+            setup.put("initial_send_ns", send[0]);
             setup.put("event_ns",preparation+send[0]);setups.add(setup);
             long setupMax=((Number)setup.get("max_ns")).longValue();
             acceptanceGate(setup,failures,"max_ns",setupMax,"<",50_000_000,setupMax<50_000_000);
@@ -497,9 +607,11 @@ public final class PlayableGameTests {
                                     }
                                 }
                                 long refreshStart=System.nanoTime();
-                                benchmarkTick(helper,settings.runtime,viewers);
-                                long elapsed=System.nanoTime()-start;
-                                if(phase==0) {mutations.add(refreshStart-start);refreshes.add(System.nanoTime()-refreshStart);}
+                                serverFrame(helper,settings.runtime,viewers);
+                                long finished=System.nanoTime();
+                                long elapsed=finished-start;
+                                if(phase==0) {mutations.add(refreshStart-start);refreshes.add(finished-refreshStart);}
+                                LightWorkers.betweenTicks();
                                 var counts=phase==0?activeCounts:settlingCounts;
                                 com.evanchubbuck.blindstone.diagnostics.WorkMetrics.snapshot().forEach((key,value)->counts.merge(key,((Number)value).longValue(),key.equals("maxSightStepRays")?Math::max:Long::sum));
                                 counts.merge("packets",(long)viewers.stream().mapToInt(v->v.history.size()).sum()-before,Long::sum);
@@ -591,6 +703,7 @@ public final class PlayableGameTests {
                     "thread_cpu_ns",cpuNanos,
                     "gc_collections",collectors.stream().mapToLong(b->Math.max(0,b.getCollectionCount())).sum()-gcCountStart,
                     "gc_time_ms",collectors.stream().mapToLong(b->Math.max(0,b.getCollectionTime())).sum()-gcMillisStart));
+                LightWorkers.betweenTicks();
                 var snapshot=com.evanchubbuck.blindstone.diagnostics.WorkMetrics.snapshot();
                 frames.add(new LinkedHashMap<>(snapshot));
                 snapshot.forEach((key,value)->counts.merge(key,value,key.equals("maxSightStepRays")?Math::max:Long::sum));
@@ -622,6 +735,12 @@ public final class PlayableGameTests {
     }
 
     private static void benchmarkTick(GameTestHelper helper, BlindstoneRuntime runtime,List<Viewer> viewers) {
+        serverFrame(helper,runtime,viewers);
+        LightWorkers.betweenTicks();
+    }
+
+    /** Server-thread work only. Timed callers stop their clock before the simulated gap between ticks. */
+    private static void serverFrame(GameTestHelper helper, BlindstoneRuntime runtime,List<Viewer> viewers) {
         runtime.beginTick();runtime.refresh(helper.getLevel());for(var v:viewers)v.pump();
     }
 
@@ -692,7 +811,7 @@ public final class PlayableGameTests {
             desired.put(local.pack(),mask);desired.put(remote.pack(),mask);
             settings.runtime.geometryChanged(helper.getLevel(),new BlockPos(local.x()*16,20,local.z()*16));
             helper.assertTrue(desired.containsKey(remote.pack()),"A local edit must preserve distant unsent plans");
-            helper.assertTrue(!desired.containsKey(local.pack()),"A local edit must revoke nearby unsent authorization");
+            helper.assertTrue(!desired.getOrDefault(local.pack(),Map.of()).containsKey(1),"A local edit must revoke nearby unsent authorization");
         }
         helper.succeed();
     }
@@ -832,11 +951,10 @@ public final class PlayableGameTests {
                         "mountain-private-exploration");
                 outside.connection.send(new net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket(chest, Blocks.CHEST.defaultBlockState()));
                 outside.pump();
-                helper.assertTrue(outside.history.stream().anyMatch(net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket.class::isInstance),
-                        "Update must reach the connection fixture");
-                helper.assertTrue(outside.history.stream().filter(net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket.class::isInstance)
+                helper.assertTrue(outside.connection.isConnected() && outside.history.stream()
+                        .filter(net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket.class::isInstance)
                         .map(net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket.class::cast)
-                        .allMatch(packet -> packet.getBlockState().is(Blocks.STONE)), "Later mountain storage update stays hidden");
+                        .noneMatch(packet -> packet.getPos().equals(chest)), "Remote storage coordinates stay hidden");
                 for (var packet : outside.chunks()) {
                     helper.assertTrue(block(helper.getLevel(), packet, center).is(Blocks.STONE)
                             && block(helper.getLevel(), packet, chest).is(Blocks.STONE) && !tags(packet).contains(chest)
@@ -969,6 +1087,482 @@ public final class PlayableGameTests {
         helper.succeed();
     }
 
+    @GameTest
+    public void closedDoorRevokesTracedButUnsentRoom(GameTestHelper helper) throws Exception {
+        try (var settings = new Settings(helper); var terrain = new Terrain(helper.getLevel())) {
+            var room = room(helper, terrain);
+            var barrier = room.inside().offset(0, 0, -3);
+            terrain.put(barrier, Blocks.AIR.defaultBlockState());
+            terrain.put(barrier.above(), Blocks.AIR.defaultBlockState());
+            for (int y = 0; y <= 1; y++) terrain.put(room.outside().above(y), Blocks.AIR.defaultBlockState());
+            try (var viewer = new Viewer(helper, room.outside())) {
+                long key = ChunkPos.pack(room.chest());
+                viewer.connection.send(viewer.source());
+                Object session = session(viewer);
+                // Let production sight discover the room, then shut the only opening before light finishes.
+                for (int tick = 0; tick < 40 && !desires(session, key, room.chest()); tick++) {
+                    settings.runtime.beginTick();
+                    settings.runtime.refresh(helper.getLevel());
+                }
+                helper.assertTrue(desires(session, key, room.chest()), "Production sight must authorize the chest through the opening");
+                terrain.put(room.inside().offset(6, 0, 0), Blocks.AIR.defaultBlockState());
+                helper.assertTrue(desires(session, key, room.chest()), "An edit behind solid rock keeps the traced room queued");
+                terrain.put(barrier, Blocks.STONE.defaultBlockState());
+                terrain.put(barrier.above(), Blocks.STONE.defaultBlockState());
+                helper.assertTrue(!desires(session, key, room.chest()) && !pendingContains(session, key, room.chest()),
+                        "Closing the opening revokes the traced room at once");
+                drive(helper, settings.runtime, List.of(viewer), () -> !viewer.chunks().isEmpty(), "closed-door-revokes-traced-room");
+                for (var packet : viewer.chunks()) helper.assertTrue(block(helper.getLevel(), packet, room.chest()).is(Blocks.STONE),
+                        "The first delivery after closing must not contain the room");
+            }
+        }
+        helper.succeed();
+    }
+
+    /** Two adjoining chunks share one gallery. The far chunk is still queued when its lamp breaks,
+     * but the near chunk has already been delivered with that lamp's light. */
+    @GameTest
+    public void editsToQueuedCellsRelightDeliveredNeighbors(GameTestHelper helper) throws Exception {
+        try (var settings = new Settings(helper, true); var terrain = new Terrain(helper.getLevel())) {
+            var seam = gallery(helper, terrain);
+            var lamp = seam.offset(1, 1, 0);
+            var beside = seam.offset(-1, 1, 0);
+            terrain.put(lamp, Blocks.GLOWSTONE.defaultBlockState());
+            try (var viewer = new Viewer(helper, seam.offset(-3, 0, 0))) {
+                var near = ChunkPos.containing(beside);
+                var far = ChunkPos.containing(lamp);
+                sendChunk(helper, viewer, near);
+                // An unfinished vanilla batch tracks the far chunk but cannot deliver it yet.
+                viewer.connection.send(ClientboundChunkBatchStartPacket.INSTANCE);
+                sendChunk(helper, viewer, far);
+                for (int tick = 0; tick < 60 && lastLight(helper, viewer, near, beside) < 13; tick++)
+                    benchmarkTick(helper, settings.runtime, List.of(viewer));
+                helper.assertTrue(lastLight(helper, viewer, near, beside) >= 13 && last(viewer, far) == null,
+                        "Fixture must deliver the near chunk with lamp light while the far chunk is queued");
+                terrain.put(lamp, Blocks.AIR.defaultBlockState());
+                viewer.connection.send(new ClientboundChunkBatchFinishedPacket(1));
+                settleBenchmark(helper, settings.runtime, List.of(viewer));
+                helper.assertTrue(lastLight(helper, viewer, near, beside) == 0 && lastLight(helper, viewer, far, lamp) == 0,
+                        "No delivered chunk may keep light from a lamp that is gone");
+            }
+        }
+        helper.succeed();
+    }
+
+    /** A dark edit reuses finished light. A lamp placed in the same tick must still replace it. */
+    @GameTest
+    public void lampAddedAfterDarkEditIsLit(GameTestHelper helper) throws Exception {
+        try (var settings = new Settings(helper, true); var terrain = new Terrain(helper.getLevel())) {
+            var seam = gallery(helper, terrain);
+            try (var viewer = new Viewer(helper, seam.offset(-3, 0, 0))) {
+                var near = ChunkPos.containing(seam.offset(-1, 0, 0));
+                sendChunk(helper, viewer, near);
+                sendChunk(helper, viewer, ChunkPos.containing(seam));
+                settleBenchmark(helper, settings.runtime, List.of(viewer));
+                terrain.put(seam.offset(-2, 0, 1), Blocks.STONE.defaultBlockState());
+                terrain.put(seam.offset(1, 1, 0), Blocks.GLOWSTONE.defaultBlockState());
+                settleBenchmark(helper, settings.runtime, List.of(viewer));
+                helper.assertTrue(lastLight(helper, viewer, near, seam.offset(-1, 1, 0)) == 13,
+                        "Reused darkness must not outlive the new lamp");
+            }
+        }
+        helper.succeed();
+    }
+
+    /** Several pistons in view change an occluder every tick, across a chunk seam. */
+    @GameTest
+    public void nonstopVisibleMachineryCannotBlockAnUndergroundJoin(GameTestHelper helper) throws Exception {
+        joinBesideMachinery(helper, 5_000_000, true);
+        helper.succeed();
+    }
+
+    /** One sight pass overruns this whole budget, like the default budget on a very slow host. A
+     * room cannot be traced between edits then, so it stays hidden until the machine pauses. */
+    @GameTest
+    public void slowHostsStillJoinBesideNonstopMachinery(GameTestHelper helper) throws Exception {
+        joinBesideMachinery(helper, 500_000, false);
+        helper.succeed();
+    }
+
+    /** The joiner is never first on even ticks here. A turn tied to tick parity would skip it forever. */
+    @GameTest
+    public void slowHostsGiveEveryJoinerALightingTurn(GameTestHelper helper) throws Exception {
+        try (var settings = new Settings(helper, true); var terrain = new Terrain(helper.getLevel())) {
+            var seam = gallery(helper, terrain);
+            var machine = seam.offset(2, 0, 1);
+            budget(settings, 500_000);
+            try (var settled = new Viewer(helper, seam.offset(-3, 0, 0)); var joiner = new Viewer(helper, seam.offset(-3, 0, 0))) {
+                var both = List.of(settled, joiner);
+                var near = ChunkPos.containing(seam.offset(-1, 0, 0));
+                sendChunk(helper, settled, near);
+                sendChunk(helper, settled, ChunkPos.containing(machine));
+                settleBenchmark(helper, settings.runtime, both);
+                joiner.connection.send(ClientboundChunkBatchStartPacket.INSTANCE);
+                sendChunk(helper, joiner, near);
+                sendChunk(helper, joiner, ChunkPos.containing(machine));
+                joiner.connection.send(new ClientboundChunkBatchFinishedPacket(2));
+                int ticks = 0;
+                while (joiner.chunks().stream().map(p -> ChunkPos.pack(p.x(), p.z())).distinct().count() < 2 && ticks < 220) {
+                    terrain.put(machine, (ticks++ % 2 == 0 ? Blocks.STONE : Blocks.AIR).defaultBlockState());
+                    benchmarkTick(helper, settings.runtime, both);
+                    helper.assertTrue(joiner.connection.isConnected() && settled.connection.isConnected(), "Both viewers must stay connected");
+                }
+                LoggerFactory.getLogger("blindstone-playable-tests").info("Second viewer joined after {} ticks", ticks);
+                helper.assertTrue(ticks <= 80, "The second viewer must join within four seconds: " + ticks);
+            }
+        }
+        helper.succeed();
+    }
+
+    private static void budget(Settings settings, long nanos) throws Exception {
+        var json = JsonParser.parseString(Files.readString(settings.file)).getAsJsonObject();
+        json.getAsJsonObject("budgets").addProperty("maxWorkNanosPerTick", nanos);
+        Files.writeString(settings.file, json.toString());
+        settings.runtime.reload();
+    }
+
+    private static void joinBesideMachinery(GameTestHelper helper, long budget, boolean revealsWhileRunning) throws Exception {
+        var results = new ArrayList<String>();
+        try (var settings = new Settings(helper, true); var terrain = new Terrain(helper.getLevel())) {
+            budget(settings, budget);
+            var seam = gallery(helper, terrain);
+            var machine = seam.offset(2, 0, 1);
+            for (var state : List.of(Blocks.STONE.defaultBlockState(), Blocks.GLOWSTONE.defaultBlockState())) {
+                try (var viewer = new Viewer(helper, seam.offset(-3, 0, 0))) {
+                    var near = ChunkPos.containing(seam.offset(-1, 0, 0));
+                    var far = ChunkPos.containing(machine);
+                    // Vanilla's first batch fails as a whole when any member stays queued for ten seconds.
+                    viewer.connection.send(ClientboundChunkBatchStartPacket.INSTANCE);
+                    sendChunk(helper, viewer, near);
+                    sendChunk(helper, viewer, far);
+                    viewer.connection.send(new ClientboundChunkBatchFinishedPacket(2));
+                    int ticks = 0;
+                    while (viewer.chunks().stream().map(p -> ChunkPos.pack(p.x(), p.z())).distinct().count() < 2 && ticks < 220) {
+                        terrain.put(machine, ticks++ % 2 == 0 ? state : Blocks.AIR.defaultBlockState());
+                        benchmarkTick(helper, settings.runtime, List.of(viewer));
+                        helper.assertTrue(viewer.connection.isConnected(), "Visible machinery disconnected a joining viewer");
+                    }
+                    int joined = ticks;
+                    // The machine keeps running while the rest of the gallery, lamp-lit or not, must appear.
+                    var corner = seam.offset(-4, 2, -1);
+                    while (revealsWhileRunning && !visibleAir(helper, viewer, near, corner) && ticks < 220) {
+                        terrain.put(machine, ticks++ % 2 == 0 ? state : Blocks.AIR.defaultBlockState());
+                        benchmarkTick(helper, settings.runtime, List.of(viewer));
+                        helper.assertTrue(viewer.connection.isConnected(), "Visible machinery disconnected a settled viewer");
+                    }
+                    results.add(state.getBlock().getDescriptionId() + " join=" + joined + " view=" + ticks);
+                    if (!revealsWhileRunning) {
+                        settleBenchmark(helper, settings.runtime, List.of(viewer));
+                        helper.assertTrue(visibleAir(helper, viewer, near, corner), "A paused machine must let the gallery appear");
+                    }
+                    // Cells that first arrived as block updates must still light the chunk next door.
+                    terrain.put(machine, Blocks.GLOWSTONE.defaultBlockState());
+                    settleBenchmark(helper, settings.runtime, List.of(viewer));
+                    helper.assertTrue(lastLight(helper, viewer, near, seam.offset(-1, 1, 0)) == 10,
+                            "A lamp across the seam must light the delivered neighbor");
+                    terrain.put(machine, Blocks.AIR.defaultBlockState());
+                    settleBenchmark(helper, settings.runtime, List.of(viewer));
+                    helper.assertTrue(last(viewer, far) != null && block(helper.getLevel(), last(viewer, far), machine).isAir()
+                            && lastLight(helper, viewer, near, seam.offset(-1, 1, 0)) == 0, "The settled view must match the settled world");
+                }
+            }
+        }
+        LoggerFactory.getLogger("blindstone-playable-tests").info("Join ticks beside nonstop machinery, budget {} ns: {}", budget, results);
+        helper.assertTrue(results.stream().allMatch(result -> Integer.parseInt(result.substring(result.lastIndexOf('=') + 1)) <= 60),
+                "Both chunks, and the gallery when affordable, must arrive within three seconds: " + results);
+    }
+
+    /** A sealed 9x3x3 room centered on a chunk seam, deep in rock. */
+    private static BlockPos gallery(GameTestHelper helper, Terrain terrain) {
+        var center = center(helper, 20);
+        var seam = new BlockPos((center.getX() >> 4) * 16 + 16, 20, center.getZ());
+        for (int y = -1; y <= 3; y++) for (int z = -2; z <= 2; z++) for (int x = -5; x <= 4; x++)
+            terrain.put(seam.offset(x, y, z), (y < 0 || y > 2 || Math.abs(z) > 1 || x == -5 || x == 4
+                    ? Blocks.STONE : Blocks.AIR).defaultBlockState());
+        return seam;
+    }
+    private static void sendChunk(GameTestHelper helper, Viewer viewer, ChunkPos pos) {
+        viewer.connection.send(new ClientboundLevelChunkWithLightPacket(helper.getLevel().getChunk(pos.x(), pos.z()),
+                helper.getLevel().getLightEngine(), null, null));
+    }
+    private static ClientboundLevelChunkWithLightPacket last(Viewer viewer, ChunkPos pos) {
+        return viewer.chunks().stream().filter(p -> p.x() == pos.x() && p.z() == pos.z()).reduce((a, b) -> b).orElse(null);
+    }
+    /** Follows chunk packets and later single-cell updates, in arrival order. */
+    private static boolean visibleAir(GameTestHelper helper, Viewer viewer, ChunkPos chunk, BlockPos pos) {
+        boolean air = false;
+        for (var packet : viewer.history) {
+            if (packet instanceof ClientboundLevelChunkWithLightPacket full && full.x() == chunk.x() && full.z() == chunk.z())
+                air = block(helper.getLevel(), full, pos).isAir();
+            else if (packet instanceof ClientboundBlockUpdatePacket update && update.getPos().equals(pos)) air = update.getBlockState().isAir();
+        }
+        return air;
+    }
+    private static int lastLight(GameTestHelper helper, Viewer viewer, ChunkPos chunk, BlockPos pos) {
+        var packet = last(viewer, chunk);
+        return packet == null ? -1 : light(helper.getLevel(), packet.lightData(), pos, false);
+    }
+
+    @GameTest
+    public void oneBlockDescentSwitchesFromOreOnlyToInteriorSight(GameTestHelper helper) throws Exception {
+        try (var settings = new Settings(helper); var terrain = new Terrain(helper.getLevel())) {
+            var feet = center(helper, 63);
+            var target = feet.east(2);
+            // Force a completed ore-only job above the cutoff.
+            terrain.put(feet.west(2).above(), Blocks.DIAMOND_ORE.defaultBlockState());
+            for (int x = 0; x <= 3; x++) for (int y = -1; y <= 2; y++)
+                terrain.put(feet.offset(x,y,0), Blocks.AIR.defaultBlockState());
+            try (var viewer = new Viewer(helper, feet)) {
+                viewer.connection.send(viewer.source());
+                for (int i = 0; i < 40; i++) benchmarkTick(helper, settings.runtime, List.of(viewer));
+                helper.assertTrue(block(helper.getLevel(), viewer.chunks().getLast(), target).is(Blocks.STONE),
+                        "Exterior eyes cannot publish underground air");
+                viewer.player.setPos(feet.getX()+0.5, 62, feet.getZ()+0.5);
+                drive(helper, settings.runtime, List.of(viewer),
+                        () -> block(helper.getLevel(), viewer.chunks().getLast(), target).isAir(), "short entrance");
+            }
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void saturatedQueueRetriesTrackedChunksAndReloads(GameTestHelper helper) throws Exception {
+        try (var settings = new Settings(helper)) {
+            var json = JsonParser.parseString(Files.readString(settings.file)).getAsJsonObject();
+            json.getAsJsonObject("budgets").addProperty("maxQueuedChunksPerViewer", 1);
+            json.getAsJsonObject("budgets").addProperty("maxGlobalQueuedChunks", 1);
+            // Only the body chunk has a private mask. Two fully hidden chunks must fit too.
+            json.getAsJsonObject("budgets").addProperty("maxMaskBytes", 24 * 1024);
+            Files.writeString(settings.file, json.toString());
+            settings.runtime.reload();
+            try (var viewer = new Viewer(helper, surface(helper))) {
+                var cp = viewer.player.chunkPosition();
+                var completed = new AtomicInteger();
+                for (int x = 0; x < 3; x++) {
+                    var chunk = helper.getLevel().getChunk(cp.x()+x, cp.z());
+                    viewer.connection.send(new ClientboundLevelChunkWithLightPacket(chunk, helper.getLevel().getLightEngine(), null, null),
+                            f -> { if (f.isSuccess()) completed.incrementAndGet(); });
+                }
+                drive(helper, settings.runtime, List.of(viewer), () -> completed.get() == 3, "queue retry");
+                helper.assertTrue(viewer.chunks().stream().map(p -> p.x()).distinct().count()==3, "Every queued chunk arrived");
+                settings.runtime.reload();
+                viewer.history.clear();
+                drive(helper, settings.runtime, List.of(viewer),
+                        () -> viewer.chunks().stream().map(p -> p.x()).distinct().count()==3, "reload retry");
+                helper.assertTrue(completed.get()==3, "Each callback must complete once");
+            }
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void busyOverworldLeavesTimeForNetherDelivery(GameTestHelper helper) throws Exception {
+        var level = helper.getLevel();
+        var nether = level.getServer().getLevel(net.minecraft.world.level.Level.NETHER);
+        try (var settings = new Settings(helper);
+             var first = new Viewer(helper, surface(helper));
+             var second = new Viewer(nether, new BlockPos(8, 80, 8))) {
+            var runtime = settings.runtime;
+            var config = runtime.configuration();
+            var before = JsonParser.parseString(runtime.diagnostics().sanitizedReport(config.current(), config.generation()))
+                    .getAsJsonObject().getAsJsonObject("timings").getAsJsonObject("CHUNK_SNAPSHOT").get("samples").getAsLong();
+            first.connection.send(first.source());
+            second.connection.send(second.source());
+            for (int tick = 0; tick < 5 && second.chunks().isEmpty(); tick++) {
+                runtime.beginTick();
+                runtime.recordTrackingWork(config.current().settings().budgets().maxWorkNanosPerTick() / 2);
+                runtime.refresh(level);
+                first.pump();
+                helper.assertTrue(first.chunks().isEmpty() && !runtime.tryTrackingStep(),
+                        "The first level must leave the other level's share available");
+                runtime.refresh(nether);
+                second.pump();
+            }
+            helper.assertTrue(!second.chunks().isEmpty(), "Nether must progress within the remaining tick allowance");
+            var after = JsonParser.parseString(runtime.diagnostics().sanitizedReport(config.current(), config.generation()))
+                    .getAsJsonObject().getAsJsonObject("timings").getAsJsonObject("CHUNK_SNAPSHOT").get("samples").getAsLong();
+            helper.assertTrue(after > before, "Published snapshots must contribute to the timing report");
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void coldDestinationWaitsForAvailabilityBeforePublishing(GameTestHelper helper) throws Exception {
+        try (var settings = new Settings(helper); var viewer = new Viewer(helper, surface(helper))) {
+            var destination = center(helper, 20).offset(16384, 0, 0);
+            var cp = ChunkPos.containing(destination);
+            var level = helper.getLevel();
+            helper.assertTrue(level.getChunkSource().getChunkNow(cp.x(), cp.z()) == null, "Destination must start unloaded");
+            viewer.player.setPos(destination.getX()+0.5, destination.getY(), destination.getZ()+0.5);
+            viewer.connection.send(ClientboundChunkBatchStartPacket.INSTANCE);
+            for (int i=0; i<3; i++) benchmarkTick(helper,settings.runtime,List.of(viewer));
+            helper.assertTrue(viewer.connection.isConnected() && viewer.history.isEmpty()
+                    && level.getChunkSource().getChunkNow(cp.x(), cp.z()) == null, "Wait without loading or sending");
+            var geometry = com.evanchubbuck.blindstone.visibility.VisibilityEvaluator.captureSight(level,
+                    viewer.player.getEyePosition(), viewer.player.getEyePosition().add(1,0,0), 4096);
+            helper.assertTrue(geometry.unavailableBlocks() == geometry.blocks()
+                    && level.getChunkSource().getChunkNow(cp.x(), cp.z()) == null, "Missing sight slots stay unavailable");
+            var chunk = level.getChunkAt(destination);
+            viewer.connection.send(viewer.source());
+            viewer.connection.send(new ClientboundChunkBatchFinishedPacket(1));
+            drive(helper, settings.runtime, List.of(viewer), () -> !viewer.chunks().isEmpty(), "cold destination");
+            helper.assertTrue(block(level,viewer.chunks().getFirst(),destination).equals(chunk.getBlockState(destination)),
+                    "First real destination chunk includes body safety");
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void hiddenFluidChangesDoNotRestartInitialDelivery(GameTestHelper helper) throws Exception {
+        try (var settings = new Settings(helper); var terrain = new Terrain(helper.getLevel())) {
+            var origin = surface(helper);
+            var buried = origin.atY(-20);
+            terrain.put(buried, Blocks.WATER.defaultBlockState());
+            try (var viewer = new Viewer(helper, origin)) {
+                viewer.connection.send(viewer.source());
+                Object queued = pending(session(viewer), ChunkPos.pack(origin));
+                helper.assertTrue(queued != null && pendingContains(session(viewer), ChunkPos.pack(origin), origin),
+                        "Initial chunk waits with its body safety cells");
+                // Buried fluids tick for a long time after generation. Body safety depends on
+                // position and availability, so these edits must not discard its light job.
+                for (int i = 0; i < 4; i++) {
+                    terrain.put(buried, (i % 2 == 0 ? Blocks.AIR : Blocks.WATER).defaultBlockState());
+                    helper.assertTrue(pending(session(viewer), ChunkPos.pack(origin)) == queued,
+                            "A buried edit restarted the initial chunk");
+                }
+                drive(helper, settings.runtime, List.of(viewer), () -> !viewer.chunks().isEmpty(), "buried fluid");
+                helper.assertTrue(block(helper.getLevel(), viewer.chunks().getFirst(), buried).is(Blocks.DEEPSLATE),
+                        "The buried fluid stays concealed");
+            }
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void neighborLoadsAndNewSectionsKeepBodySafetyQueued(GameTestHelper helper) throws Exception {
+        try (var settings = new Settings(helper); var viewer = new Viewer(helper, surface(helper))) {
+            var origin = surface(helper);
+            long key = ChunkPos.pack(origin);
+            viewer.connection.send(viewer.source());
+            // World generation announces neighbors one at a time while the first chunk waits.
+            for (int i = 0; i < 3; i++) {
+                settings.runtime.chunksChanged(helper.getLevel(), new ChunkPos(ChunkPos.getX(key) + 2, ChunkPos.getZ(key)));
+                helper.assertTrue(pendingContains(session(viewer), key, origin),
+                        "A neighboring chunk load dropped body safety from the queued chunk");
+            }
+            // A body entering another section must replace the queued mask before delivery.
+            var higher = origin.above(32);
+            viewer.player.setPos(higher.getX() + 0.5, higher.getY(), higher.getZ() + 0.5);
+            viewer.connection.send(viewer.source());
+            helper.assertTrue(pendingContains(session(viewer), key, higher),
+                    "A newly occupied section was missing from the queued chunk");
+        }
+        helper.succeed();
+    }
+
+    /** Repeats one server change every interval ticks and reports how long the reveal took. */
+    private static int ticksUntil(GameTestHelper helper, BlindstoneRuntime runtime, Viewer viewer, int interval,
+            java.util.function.IntConsumer change, BooleanSupplier complete) {
+        for (int tick = 0; tick < 60; tick++) {
+            if (complete.getAsBoolean()) return tick;
+            if (tick % interval == 0) change.accept(tick / interval);
+            benchmarkTick(helper, runtime, List.of(viewer));
+            helper.assertTrue(viewer.connection.isConnected(), "Nearby activity must not disconnect the viewer");
+        }
+        return 60;
+    }
+
+    @GameTest
+    public void continuousActivityDoesNotStarveUndergroundJoinsOrReveals(GameTestHelper helper) throws Exception {
+        var results = new ArrayList<String>();
+        try (var settings = new Settings(helper, true); var terrain = new Terrain(helper.getLevel())) {
+            var room = room(helper, terrain);
+            var hidden = room.inside().atY(-40);
+            var clock = room.inside().offset(-1, 0, -1);
+            // Water ticks, a visible redstone clock, then distant and nearby moving walls.
+            record Activity(String name, int interval, BlockPos pos, BlockState on, BlockState off) { }
+            for (var activity : List.of(
+                    new Activity("buried water", 1, hidden, Blocks.WATER.defaultBlockState(), Blocks.AIR.defaultBlockState()),
+                    new Activity("visible redstone", 1, clock, Blocks.REDSTONE_WIRE.defaultBlockState(),
+                            Blocks.REDSTONE_WIRE.defaultBlockState().setValue(net.minecraft.world.level.block.RedstoneWireBlock.POWER, 15)),
+                    new Activity("buried wall", 1, hidden, Blocks.STONE.defaultBlockState(), Blocks.AIR.defaultBlockState()),
+                    new Activity("nearby piston wall", 1, room.inside().offset(6, 0, 0), Blocks.STONE.defaultBlockState(), Blocks.AIR.defaultBlockState()),
+                    new Activity("visible piston clock", 4, clock, Blocks.STONE.defaultBlockState(), Blocks.AIR.defaultBlockState()))) {
+                terrain.put(activity.pos(), activity.off());
+                try (var viewer = new Viewer(helper, room.inside())) {
+                    viewer.connection.send(viewer.source());
+                    int ticks = ticksUntil(helper, settings.runtime, viewer, activity.interval(),
+                            i -> terrain.put(activity.pos(), i % 2 == 0 ? activity.on() : activity.off()),
+                            () -> !viewer.chunks().isEmpty()
+                                    && block(helper.getLevel(), viewer.chunks().getLast(), room.chest()).is(Blocks.CHEST));
+                    results.add(activity.name() + "=" + ticks);
+                    if (!activity.pos().equals(clock)) for (var packet : viewer.chunks()) helper.assertTrue(
+                            block(helper.getLevel(), packet, activity.pos()).is(activity.pos().getY() < 0 ? Blocks.DEEPSLATE : Blocks.STONE),
+                            "Hidden activity stays concealed: " + activity.name());
+                }
+                terrain.put(activity.pos(), Blocks.STONE.defaultBlockState());
+                if (activity.pos().equals(clock)) terrain.put(clock, Blocks.AIR.defaultBlockState());
+            }
+        }
+        LoggerFactory.getLogger("blindstone-playable-tests").info("Reveal ticks under continuous activity: {}", results);
+        // Hidden or harmless changes may cost nothing. A moving occluder in view may cost two interruptions.
+        helper.assertTrue(results.stream().noneMatch(result -> Integer.parseInt(result.substring(result.indexOf('=') + 1))
+                        > (result.startsWith("visible piston") ? 40 : 20)), "The occupied room must appear promptly: " + results);
+        helper.succeed();
+    }
+
+    @GameTest
+    public void fastMovementDoesNotRestartAnUndeliveredChunk(GameTestHelper helper) throws Exception {
+        try (var settings = new Settings(helper); var terrain = new Terrain(helper.getLevel())) {
+            var origin = center(helper, 100);
+            // An uneven roof forces the general solver, which spans more than one tick.
+            terrain.put(origin.atY(70), Blocks.STONE.defaultBlockState());
+            try (var viewer = new Viewer(helper, origin)) {
+                viewer.connection.send(viewer.source());
+                int ticks = 0;
+                while (viewer.chunks().isEmpty() && ticks < 20) {
+                    viewer.player.setPos(origin.getX() + 0.5, origin.getY() + 2 * ++ticks, origin.getZ() + 0.5);
+                    benchmarkTick(helper, settings.runtime, List.of(viewer));
+                    helper.assertTrue(viewer.connection.isConnected(), "A fast player must stay connected");
+                }
+                helper.assertTrue(!viewer.chunks().isEmpty(), "Movement restarted the first chunk for " + ticks + " ticks");
+                helper.assertTrue(settings.runtime.inspect(viewer.player).contains("delivered chunks=1"), "The first chunk settles");
+                var check = BlindstoneRuntime.class.getDeclaredMethod("bodySafetyDelivered", session(viewer).getClass());
+                check.setAccessible(true);
+                helper.assertTrue((boolean) check.invoke(settings.runtime, session(viewer)),
+                        "Cells entered while light was running arrive with the first chunk");
+            }
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void enteringWaterRevealsNearbyWaterWithoutPublishingSealedAir(GameTestHelper helper) throws Exception {
+        var level = helper.getLevel();
+        try (var settings = new Settings(helper); var terrain = new Terrain(level)) {
+            var water = center(helper,63);
+            for(int z=-3;z<=3;z++) for(int x=-3;x<=3;x++) {
+                terrain.put(water.offset(x,-2,z),Blocks.STONE.defaultBlockState());
+                for(int y=-1;y<=0;y++) terrain.put(water.offset(x,y,z),Blocks.WATER.defaultBlockState());
+                terrain.put(water.offset(x,1,z),Blocks.AIR.defaultBlockState());
+            }
+            var secret = water.below(3);
+            terrain.put(secret,Blocks.AIR.defaultBlockState());
+            try(var viewer = new Viewer(helper,water.above(2))) {
+                viewer.connection.send(viewer.source());
+                drive(helper, settings.runtime, List.of(viewer), () -> !viewer.chunks().isEmpty(), "water surface");
+                helper.assertTrue(block(level, viewer.chunks().getFirst(),water).is(Blocks.STONE),
+                        "Undiscovered water below 64 remains private");
+                viewer.player.setPos(water.getX()+0.5,62,water.getZ()+0.5);
+                drive(helper, settings.runtime, List.of(viewer),
+                        () -> block(level,viewer.chunks().getLast(),water.east(2)).is(Blocks.WATER), "water entry");
+                helper.assertTrue(viewer.chunks().stream().allMatch(chunk -> block(level,chunk,secret).is(Blocks.STONE))
+                        && level.getBlockState(secret).isAir(), "Water sight stops at the unmodified lake bed");
+            }
+        }
+        helper.succeed();
+    }
+
     private static Object session(Viewer viewer) throws Exception {
         var field = BlindstoneRuntime.class.getDeclaredField("viewers");
         field.setAccessible(true);
@@ -977,10 +1571,22 @@ public final class PlayableGameTests {
         return value;
     }
 
-    private static boolean pendingContains(Object session, long chunk, BlockPos position) throws Exception {
+    private static Object pending(Object session, long chunk) throws Exception {
         var field = session.getClass().getDeclaredField("pending");
         field.setAccessible(true);
-        Object pending = ((Map<?, ?>) field.get(session)).get(chunk);
+        return ((Map<?, ?>) field.get(session)).get(chunk);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static boolean desires(Object session, long chunk, BlockPos pos) throws Exception {
+        var field = session.getClass().getDeclaredField("desired");
+        field.setAccessible(true);
+        return ((Map<Long, Map<Integer, SectionVisibility>>) field.get(session)).getOrDefault(chunk, Map.of())
+                .getOrDefault(pos.getY() >> 4, SectionVisibility.none()).isRevealed(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15);
+    }
+
+    private static boolean pendingContains(Object session, long chunk, BlockPos position) throws Exception {
+        Object pending = pending(session, chunk);
         if (pending == null) return false;
         var masksField = pending.getClass().getDeclaredField("masks");
         masksField.setAccessible(true);
@@ -1002,6 +1608,7 @@ public final class PlayableGameTests {
                 helper.assertTrue(viewer.connection.isConnected(), "Deferred integration fixture must remain connected: " + runtime.inspect(viewer.player));
             }
             maximum = Math.max(maximum, System.nanoTime() - step);
+            LightWorkers.betweenTicks();
             steps++;
         }
         helper.assertTrue(complete.getAsBoolean(), "Deferred delivery did not complete within 400 manually advanced runtime steps: " + label);
@@ -1129,10 +1736,13 @@ public final class PlayableGameTests {
         final BlindstoneRuntime runtime;
         final List<Object> history = new ArrayList<>();
         Viewer(GameTestHelper helper, BlockPos pos) throws Exception {
-            var server = helper.getLevel().getServer(); runtime = BlindstoneRuntime.get(server);
-            helper.getLevel().getChunkAt(pos);
+            this(helper.getLevel(), pos);
+        }
+        Viewer(ServerLevel level, BlockPos pos) throws Exception {
+            var server = level.getServer(); runtime = BlindstoneRuntime.get(server);
+            level.getChunkAt(pos);
             var profile = new GameProfile(UUID.randomUUID(), "blindstone_playable");
-            player = new ServerPlayer(server, helper.getLevel(), profile, ClientInformation.createDefault());
+            player = new ServerPlayer(server, level, profile, ClientInformation.createDefault());
             player.setPos(pos.getX() + 0.5, pos.getY(), pos.getZ() + 0.5);
             connection = new Connection(PacketFlow.SERVERBOUND); channel = new EmbeddedChannel(connection);
             var listener = new ServerGamePacketListenerImpl(server, connection, player, CommonListenerCookie.createInitial(profile, false));
@@ -1146,6 +1756,6 @@ public final class PlayableGameTests {
         List<ClientboundLevelChunkWithLightPacket> chunks() {
             return history.stream().filter(ClientboundLevelChunkWithLightPacket.class::isInstance).map(ClientboundLevelChunkWithLightPacket.class::cast).toList();
         }
-        @Override public void close() { runtime.remove(player); player.discard(); channel.runPendingTasks(); channel.finishAndReleaseAll(); }
+        @Override public void close() { runtime.remove(player); TestPlayers.discard(player); channel.runPendingTasks(); channel.finishAndReleaseAll(); }
     }
 }

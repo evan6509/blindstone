@@ -1,12 +1,14 @@
 package com.evanchubbuck.blindstone.network;
 
-import java.util.LinkedHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
 import java.util.Map;
 import net.minecraft.network.protocol.game.ClientboundLightUpdatePacketData;
 import net.minecraft.world.level.ChunkPos;
 import org.jspecify.annotations.Nullable;
 
-/** Per-viewer cooperative jobs and generation-keyed cache sharing one explicit global memory cap. */
+/** Per-viewer jobs and generation-keyed cache sharing one explicit global memory cap.
+ * World capture, scheduling, invalidation and publication stay on the server thread. Between capture
+ * and packet assembly, a job owns all its data, so a memory budget with workers may run it there. */
 public final class LightScheduler {
     /** Pass the same instance to every viewer scheduler to enforce a global rather than per-viewer cap. */
     public static final class MemoryBudget {
@@ -30,14 +32,29 @@ public final class LightScheduler {
             if(idle.remove(value.key)!=null) idleBytes-=value.bytes;
         }
         private final Map<net.minecraft.world.level.chunk.LevelChunk, Long> revisions = new java.util.WeakHashMap<>();
-        public MemoryBudget(long maxBytes) {
+        private final java.util.concurrent.Executor workers;
+        // Cancelled jobs keep their reservation until their worker stops touching the arrays.
+        private final java.util.ArrayList<Shared> abandoned = new java.util.ArrayList<>();
+        /** Every phase runs cooperatively inside step. */
+        public MemoryBudget(long maxBytes) { this(maxBytes, null); }
+        public MemoryBudget(long maxBytes, java.util.concurrent.Executor workers) {
+            this.workers = workers;
             if (maxBytes < 262144 || maxBytes > 1_073_741_824L) throw new IllegalArgumentException("Invalid global light memory budget");
             this.maxBytes = maxBytes;
         }
-        public synchronized long usedBytes() { return usedBytes; }
+        public synchronized long usedBytes() { reap(); return usedBytes; }
+        private void reap() {
+            if (abandoned.isEmpty()) return;
+            abandoned.removeIf(shared -> {
+                if (!shared.compute.finished) return false;
+                release(shared.bytes);
+                return true;
+            });
+        }
         public long maxBytes() { return maxBytes; }
         private synchronized boolean reserve(long bytes) {
             if(bytes<0) return false;
+            reap();
             while(bytes>maxBytes-usedBytes) if(!evictIdle()) return false;
             usedBytes += bytes;
             return true;
@@ -58,22 +75,60 @@ public final class LightScheduler {
         long bytes;
         int owners;
         ClientboundLightUpdatePacketData light;
+        Compute compute;
         Shared(SharedKey key, FilteredLight.Job job, long bytes) { this.key=key;this.job=job;this.bytes=bytes; }
     }
+    /** Volatile completion publishes every array write to the server thread. */
+    private static final class Compute implements Runnable {
+        private final FilteredLight.Job job;
+        private volatile boolean cancelled;
+        private volatile boolean finished;
+        private Throwable failure;
+        Compute(FilteredLight.Job job) { this.job = job; }
+        @Override public void run() {
+            try { job.compute(() -> cancelled); }
+            catch (Throwable error) { failure = error; }
+            finally { finished = true; }
+        }
+    }
+    private static final java.util.concurrent.ThreadPoolExecutor WORKERS = createWorkers();
+    private static java.util.concurrent.ThreadPoolExecutor createWorkers() {
+        // Leave cores for the server thread, network threads and vanilla's own workers.
+        int count = Math.clamp((Runtime.getRuntime().availableProcessors() - 1) / 2, 1, 4);
+        var ids = new java.util.concurrent.atomic.AtomicInteger();
+        // The memory budget bounds submitted jobs, so the queue needs no second limit.
+        var pool = new java.util.concurrent.ThreadPoolExecutor(count, count, 30, java.util.concurrent.TimeUnit.SECONDS,
+                new java.util.concurrent.LinkedBlockingQueue<>(), task -> {
+            var thread = new Thread(task, "blindstone-light-" + ids.incrementAndGet());
+            thread.setDaemon(true);
+            thread.setPriority(Thread.NORM_PRIORITY - 1);
+            return thread;
+        });
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
+    public static java.util.concurrent.Executor workers() { return WORKERS; }
+    /** Lets a test fixture model the time between server ticks without guessing a sleep. */
+    public static boolean workersIdle() { return WORKERS.getQueue().isEmpty() && WORKERS.getActiveCount() == 0; }
+
     private record Pending(ChunkPos chunk, long generation, Shared shared) { }
     private record Ready(long generation, Shared shared) { }
 
     private SharedKey sharedKey(ChunkPos center, PacketFilter.Context context) {
-        var terrain=new java.util.ArrayList<Object>();
+        var terrain=new java.util.ArrayList<Object>(50);
         Map<Long,Map<Integer,com.evanchubbuck.blindstone.SectionVisibility>> masks=new java.util.HashMap<>();
         for(int z=center.z()-1;z<=center.z()+1;z++) for(int x=center.x()-1;x<=center.x()+1;x++) {
             long key=ChunkPos.pack(x,z);
             var source=context.level().getChunkSource().getChunkNow(x,z);
             terrain.add(source);
             terrain.add(source==null?0L:memory.revisions.getOrDefault(source,0L));
+            // The center fixes the halo coordinates. Omit empty masks from
+            // the key and retain all private cells, including neighbor masks.
+            var sections = context.masks(new ChunkPos(x,z));
+            if (sections.isEmpty()) continue;
             var nonempty=new java.util.HashMap<Integer,com.evanchubbuck.blindstone.SectionVisibility>();
-            context.masks(new ChunkPos(x,z)).forEach((y,m)->{if(m.count()!=0)nonempty.put(y,m);});
-            masks.put(key,Map.copyOf(nonempty));
+            sections.forEach((y,m)->{if(m.count()!=0)nonempty.put(y,m);});
+            if (!nonempty.isEmpty()) masks.put(key,Map.copyOf(nonempty));
         }
         // Terrain horizons depend on one further chunk outside the light halo.
         for(int z=center.z()-2;z<=center.z()+2;z++) for(int x=center.x()-2;x<=center.x()+2;x++) {
@@ -86,7 +141,13 @@ public final class LightScheduler {
     private void release(Shared shared) {
         if(--shared.owners==0) {
             if(shared.light!=null) memory.retain(shared);
-            else {memory.shared.remove(shared.key,shared);memory.release(shared.bytes);}
+            else {
+                memory.shared.remove(shared.key,shared);
+                if (shared.compute != null && !shared.compute.finished) {
+                    shared.compute.cancelled = true;
+                    memory.abandoned.add(shared);
+                } else memory.release(shared.bytes);
+            }
         }
     }
     private net.minecraft.server.level.ServerLevel level;
@@ -94,8 +155,8 @@ public final class LightScheduler {
     private final int maxJobs;
     private final int maxReady;
     private final MemoryBudget memory;
-    private final Map<Long, Pending> jobs = new LinkedHashMap<>();
-    private final Map<Long, Ready> ready = new LinkedHashMap<>(16, 0.75F, true);
+    private final Long2ObjectLinkedOpenHashMap<Pending> jobs = new Long2ObjectLinkedOpenHashMap<>();
+    private final Long2ObjectLinkedOpenHashMap<Ready> ready = new Long2ObjectLinkedOpenHashMap<>();
     private long completedJobs;
     private long completedOperations;
     private long completedNanos;
@@ -109,6 +170,12 @@ public final class LightScheduler {
         this.memory = memory;
     }
 
+    /** Bind the level early so edits before the first request already advance revisions. */
+    public LightScheduler(int maxJobs, int maxReady, MemoryBudget memory, net.minecraft.server.level.ServerLevel level) {
+        this(maxJobs, maxReady, memory);
+        this.level = level;
+    }
+
     /** False means bounded capacity is full; caller should keep delivery queued and retry. */
     public boolean request(ChunkPos chunk, PacketFilter.Context frozenContext, long generation) {
         if (!frozenContext.level().getServer().isSameThread()) throw new IllegalStateException("Light requests require the owning server thread");
@@ -116,7 +183,7 @@ public final class LightScheduler {
         level=frozenContext.level();
         if(!registered) {registered=true;memory.schedulers++;}
         long key = chunk.pack();
-        var cached = ready.get(key);
+        var cached = ready.getAndMoveToLast(key);
         if (cached != null && cached.generation() == generation) return true;
         var pending = jobs.get(key);
         if (pending != null && pending.generation() == generation) return true;
@@ -145,17 +212,35 @@ public final class LightScheduler {
         if (maxOperations < 1 || maxNanos < 1) throw new IllegalArgumentException("Positive light scheduler slice required");
         long start = System.nanoTime();
         int consumed = 0;
-        while (!jobs.isEmpty() && consumed < maxOperations) {
+        int waiting = 0;
+        while (waiting < jobs.size() && consumed < maxOperations) {
             long remaining = maxNanos - (System.nanoTime() - start);
             if (remaining <= 0) break;
-            var entry = jobs.entrySet().iterator().next();
-            long key = entry.getKey();
-            var pending = entry.getValue();
-            jobs.remove(key);
+            long key = jobs.firstLongKey();
+            var pending = jobs.removeFirst();
             boolean released = false;
             try {
                 var shared=pending.shared();
-                if(shared.light==null) consumed += shared.job.step(Math.min(4096, maxOperations - consumed), remaining);
+                if (shared.light == null) {
+                    if (shared.compute == null && memory.workers != null && shared.job.detached()) {
+                        var compute = new Compute(shared.job);
+                        memory.workers.execute(compute);
+                        shared.compute = compute;
+                    }
+                    // Read this volatile before any other job state the worker may have written.
+                    if (shared.compute != null && !shared.compute.finished) {
+                        jobs.put(key, pending);
+                        waiting++;
+                        continue;
+                    }
+                    if (shared.compute != null) {
+                        if (shared.compute.failure != null)
+                            throw new IllegalStateException("Filtered light worker failed", shared.compute.failure);
+                        shared.compute = null;
+                    }
+                    consumed += shared.job.step(Math.min(4096, maxOperations - consumed), remaining, memory.workers != null);
+                }
+                waiting = 0;
                 if (shared.light!=null || shared.job.isDone()) {
                     completedJobs++;
                     if(shared.light==null) {
@@ -185,18 +270,42 @@ public final class LightScheduler {
     }
 
     public @Nullable ClientboundLightUpdatePacketData getReady(ChunkPos chunk, long generation) {
-        var value = ready.get(chunk.pack());
+        var value = ready.getAndMoveToLast(chunk.pack());
         return value != null && value.generation() == generation ? value.shared().light : null;
     }
 
     public @Nullable ClientboundLightUpdatePacketData peekReady(ChunkPos chunk) {
-        var value=ready.get(chunk.pack());return value==null?null:value.shared().light;
+        var value=ready.getAndMoveToLast(chunk.pack());return value==null?null:value.shared().light;
     }
 
     public void revise(ChunkPos changed) {
         if(level!=null) {
             var source=level.getChunkSource().getChunkNow(changed.x(),changed.z());
             if(source!=null) memory.revisions.merge(source,1L,Long::sum);
+        }
+    }
+
+    /** Drop unowned results that reveal a changed cell. Nobody was watching, so no viewer
+     * advanced the chunk revision, and a returning viewer could otherwise match old light.
+     * Without any viewer in the level nobody tracks its public cells either. */
+    public static void changed(MemoryBudget memory, net.minecraft.server.level.ServerLevel level, net.minecraft.core.BlockPos pos,
+            boolean watched) {
+        if (memory.idle.isEmpty()) return;
+        long chunk = ChunkPos.pack(pos);
+        var iterator = memory.idle.values().iterator();
+        while (iterator.hasNext()) {
+            var shared = iterator.next();
+            if (shared.key.level() != level) continue;
+            var sections = shared.key.masks().get(chunk);
+            var mask = sections == null ? null : sections.get(pos.getY() >> 4);
+            boolean revealed = mask != null && mask.isRevealed(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15);
+            boolean unwatched = !watched && Math.abs(shared.key.center().x() - (pos.getX() >> 4)) <= 2
+                    && Math.abs(shared.key.center().z() - (pos.getZ() >> 4)) <= 2;
+            if (!revealed && !unwatched) continue;
+            iterator.remove();
+            memory.shared.remove(shared.key, shared);
+            memory.idleBytes -= shared.bytes;
+            memory.release(shared.bytes);
         }
     }
 
@@ -213,7 +322,7 @@ public final class LightScheduler {
         for (int z = changed.z() - 2; z <= changed.z() + 2; z++)
             for (int x = changed.x() - 2; x <= changed.x() + 2; x++) {
                 long key=ChunkPos.pack(x,z);
-                var old=ready.get(key);
+                var old=ready.getAndMoveToLast(key);
                 remove(key);
                 if(old!=null && old.shared().owners==0 && memory.idle.remove(old.shared().key)!=null) {
                     var shared=old.shared();memory.idleBytes-=shared.bytes;memory.shared.remove(shared.key,shared);memory.release(shared.bytes);
@@ -244,10 +353,8 @@ public final class LightScheduler {
         ready.put(key,new Ready(generation,shared));
     }
     private boolean evictReady() {
-        var iterator = ready.entrySet().iterator();
-        if (!iterator.hasNext()) return false;
-        var value = iterator.next().getValue();
-        iterator.remove();
+        if (ready.isEmpty()) return false;
+        var value = ready.removeFirst();
         release(value.shared());
         return true;
     }

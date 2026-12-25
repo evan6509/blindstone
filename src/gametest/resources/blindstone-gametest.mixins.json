@@ -1,0 +1,11 @@
+{
+  "required": true,
+  "package": "com.evanchubbuck.blindstone.gametest.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "mixins": [
+    "OfflineServicesDiscoveryMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

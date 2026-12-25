@@ -60,14 +60,8 @@ public final class GeometrySnapshot {
      * Source and availability reads use a reusable position cursor; no cursor is retained. */
     public static GeometrySnapshot capture(BlockGetter source, BlockPos min, BlockPos max,
             Predicate<BlockPos> available) {
-        long sx = (long) max.getX() - min.getX() + 1;
-        long sy = (long) max.getY() - min.getY() + 1;
-        long sz = (long) max.getZ() - min.getZ() + 1;
-        if (sx < 1 || sy < 1 || sz < 1 || sx > 35 || sy > 35 || sz > 35
-                || sx * sy * sz > MAX_BLOCKS) throw new IllegalArgumentException("Snapshot exceeds fixed geometry bounds");
-        if (com.evanchubbuck.blindstone.diagnostics.WorkMetrics.enabled) { com.evanchubbuck.blindstone.diagnostics.WorkMetrics.captures++; com.evanchubbuck.blindstone.diagnostics.WorkMetrics.cells += sx * sy * sz; }
-        int sizeX = (int) sx, sizeY = (int) sy, sizeZ = (int) sz;
-        BlockState[] states = new BlockState[sizeX * sizeY * sizeZ];
+        BlockState[] states = buffer(min, max);
+        int sizeX = max.getX() - min.getX() + 1, sizeY = max.getY() - min.getY() + 1, sizeZ = max.getZ() - min.getZ() + 1;
         int unavailable = 0;
         var cursor = new BlockPos.MutableBlockPos();
         for (int y = 0; y < sizeY; y++) for (int z = 0; z < sizeZ; z++) for (int x = 0; x < sizeX; x++) {
@@ -75,6 +69,90 @@ public final class GeometrySnapshot {
             if (available.test(pos)) states[(y * sizeZ + z) * sizeX + x] = source.getBlockState(pos);
             else unavailable++;
         }
+        return resolve(min, sizeX, sizeY, sizeZ, states, unavailable, true);
+    }
+
+    private static BlockState[] buffer(BlockPos min, BlockPos max) {
+        long sx = (long) max.getX() - min.getX() + 1;
+        long sy = (long) max.getY() - min.getY() + 1;
+        long sz = (long) max.getZ() - min.getZ() + 1;
+        if (sx < 1 || sy < 1 || sz < 1 || sx > 35 || sy > 35 || sz > 35
+                || sx * sy * sz > MAX_BLOCKS) throw new IllegalArgumentException("Snapshot exceeds fixed geometry bounds");
+        if (com.evanchubbuck.blindstone.diagnostics.WorkMetrics.enabled) { com.evanchubbuck.blindstone.diagnostics.WorkMetrics.captures++; com.evanchubbuck.blindstone.diagnostics.WorkMetrics.cells += sx * sy * sz; }
+        int sizeX = (int) sx, sizeY = (int) sy, sizeZ = (int) sz;
+        return new BlockState[sizeX * sizeY * sizeZ];
+    }
+
+    /** Copy contiguous rows from loaded sections only. Missing and out-of-world
+     * cells stay null, exactly like an unavailable cell in capture(). */
+    static GeometrySnapshot captureLoaded(net.minecraft.server.level.ServerLevel level, BlockPos min, BlockPos max) {
+        if (!level.getServer().isSameThread()) throw new IllegalStateException("Geometry requires the server thread");
+        BlockState[] states = buffer(min, max);
+        int sx = max.getX() - min.getX() + 1, sy = max.getY() - min.getY() + 1, sz = max.getZ() - min.getZ() + 1;
+        int unavailable = states.length;
+        boolean moving = false;
+        int low = Math.max(min.getY(), level.getMinY()), high = Math.min(max.getY(), level.getMaxY());
+        for (int cz = min.getZ() >> 4; cz <= max.getZ() >> 4; cz++) {
+            for (int cx = min.getX() >> 4; cx <= max.getX() >> 4; cx++) {
+                var chunk = level.getChunkSource().getChunkNow(cx, cz);
+                if (chunk == null || low > high) continue;
+                int x0 = Math.max(min.getX(), cx * 16), x1 = Math.min(max.getX(), cx * 16 + 15);
+                int z0 = Math.max(min.getZ(), cz * 16), z1 = Math.min(max.getZ(), cz * 16 + 15);
+                unavailable -= (x1 - x0 + 1) * (z1 - z0 + 1) * (high - low + 1);
+                for (int base = low & ~15; base <= high; base += 16) {
+                    var section = chunk.getSection(chunk.getSectionIndex(base));
+                    // A negative palette test proves no animating block needs a
+                    // neighboring-cell override. A positive result still uses the exact pass.
+                    moving |= section.maybeHas(GeometrySnapshot::canAnimateAcrossCells);
+                    var first = section.getBlockState(0, 0, 0);
+                    boolean uniform = !section.maybeHas(state -> state != first);
+                    for (int y = Math.max(base, low); y <= Math.min(base + 15, high); y++) {
+                        for (int z = z0; z <= z1; z++) {
+                            int index = ((y - min.getY()) * sz + z - min.getZ()) * sx + x0 - min.getX();
+                            if (uniform) java.util.Arrays.fill(states, index, index + x1 - x0 + 1, first);
+                            else for (int x = x0; x <= x1; x++)
+                                states[index++] = section.getBlockState(x & 15, y & 15, z & 15);
+                        }
+                    }
+                }
+            }
+        }
+        return resolve(min, sx, sy, sz, states, unavailable, moving);
+    }
+
+    /** True only when swapping these states cannot change any captured cell, including a neighbor's.
+     * Anything position-dependent, animated, or made of lava is treated as a change. */
+    public static boolean sameSight(BlockState before, BlockState after) {
+        if (before == after) return true;
+        if (!positionIndependent(before) || !positionIndependent(after)) return false;
+        return cell(before).equals(cell(after));
+    }
+
+    private static boolean positionIndependent(BlockState state) {
+        return !state.getBlock().hasDynamicShape() && !state.hasOffsetFunction() && !canAnimateAcrossCells(state)
+                && !state.is(Blocks.POWDER_SNOW) && !state.getFluidState().is(FluidTags.LAVA);
+    }
+
+    private static Cell cell(BlockState state) {
+        var empty = net.minecraft.world.level.EmptyBlockGetter.INSTANCE;
+        VoxelShape sight = seeThrough(state) ? Shapes.empty()
+                : state.getVisualShape(empty, BlockPos.ZERO, CollisionContext.empty());
+        return new Cell(boxes(sight), boxes(Shapes.or(sight, state.getCollisionShape(empty, BlockPos.ZERO))));
+    }
+
+    private static boolean seeThrough(BlockState state) {
+        return state.getBlock() instanceof HalfTransparentBlock
+                || state.getBlock() instanceof StainedGlassPaneBlock || state.is(Blocks.GLASS_PANE);
+    }
+
+    private static boolean canAnimateAcrossCells(BlockState state) {
+        return state.getBlock() instanceof AbstractChestBlock<?> || state.getBlock() instanceof ShulkerBoxBlock
+                || state.is(Blocks.MOVING_PISTON);
+    }
+
+    private static GeometrySnapshot resolve(BlockPos min, int sizeX, int sizeY, int sizeZ,
+                                            BlockState[] states, int unavailable, boolean moving) {
+        var cursor = new BlockPos.MutableBlockPos();
         BlockGetter frozen = new BlockGetter() {
             @Override public BlockEntity getBlockEntity(BlockPos pos) { return null; }
             @Override public int getHeight() { return sizeY; }
@@ -87,8 +165,8 @@ public final class GeometrySnapshot {
                 return state == null ? Blocks.BEDROCK.defaultBlockState() : state;
             }
         };
-        boolean[] movingHalo = new boolean[states.length];
-        for (int y = 0; y < sizeY; y++) for (int z = 0; z < sizeZ; z++) for (int x = 0; x < sizeX; x++) {
+        boolean[] movingHalo = moving ? new boolean[states.length] : null;
+        if (moving) for (int y = 0; y < sizeY; y++) for (int z = 0; z < sizeZ; z++) for (int x = 0; x < sizeX; x++) {
             BlockState state = states[(y * sizeZ + z) * sizeX + x];
             if (state == null) continue;
             if (state.getBlock() instanceof AbstractChestBlock<?>) {
@@ -114,7 +192,7 @@ public final class GeometrySnapshot {
             int i = (y * sizeZ + z) * sizeX + x;
             BlockState state = states[i];
             if (state == null) continue;
-            if (movingHalo[i] || state.is(Blocks.POWDER_SNOW)) { cells[i] = SOLID; continue; }
+            if ((moving && movingHalo[i]) || state.is(Blocks.POWDER_SNOW)) { cells[i] = SOLID; continue; }
             // Only eligible static cells enter this capture-local cache. Reusing one
             // also reuses its eligibility decision; halo overrides still take priority.
             var cached = staticShapes.get(state);
@@ -124,8 +202,7 @@ public final class GeometrySnapshot {
             boolean cacheable = !state.getBlock().hasDynamicShape() && !state.hasOffsetFunction()
                     && !state.getFluidState().is(FluidTags.LAVA);
             BlockPos pos = cursor.set(min.getX()+x,min.getY()+y,min.getZ()+z);
-            VoxelShape sight = state.getBlock() instanceof HalfTransparentBlock
-                    || state.getBlock() instanceof StainedGlassPaneBlock || state.is(Blocks.GLASS_PANE)
+            VoxelShape sight = seeThrough(state)
                     ? Shapes.empty() : state.getVisualShape(frozen, pos, CollisionContext.empty());
             FluidState fluid = state.getFluidState();
             if (fluid.is(FluidTags.LAVA)) sight = Shapes.or(sight, fluid.getShape(frozen, pos));
@@ -212,15 +289,38 @@ public final class GeometrySnapshot {
                 if(!fullSight(cells[next]))queue[tail++]=next;
             }
         }
+        // Keep unavailable targets for the evaluator's explicit incomplete result.
+        // Add them only after traversal so they cannot connect separate regions.
+        if (unavailable != 0) for (int i = 0; i < cells.length; i++) if (cells[i] == null) reached.set(i);
         return reached;
     }
 
-    boolean reachableSightCell(BitSet reached,BlockPos pos) {
-        int x=pos.getX()-min.getX(),y=pos.getY()-min.getY(),z=pos.getZ()-min.getZ();
-        if(x<0||y<0||z<0||x>=sizeX||y>=sizeY||z>=sizeZ)return false;
-        int index=(y*sizeZ+z)*sizeX+x;
-        // Keep missing candidates so the evaluator still reports incomplete geometry explicitly.
-        return cells[index]==null||reached.get(index);
+    /** Every cell a ray from one viewpoint could visit. An edit with no such cell in its immediate
+     * neighborhood cannot change any result traced from there: rays stop before reaching it, and
+     * opening it cannot join a region that nothing reaches. The one-cell margin covers shapes that
+     * depend on, or animate into, an adjacent cell. */
+    public static final class Reach {
+        private final BlockPos min;
+        private final int sizeX, sizeY, sizeZ;
+        private final BitSet cells;
+        private Reach(GeometrySnapshot geometry, BitSet cells) {
+            min = geometry.min; sizeX = geometry.sizeX; sizeY = geometry.sizeY; sizeZ = geometry.sizeZ;
+            this.cells = cells;
+        }
+        public boolean influencedBy(BlockPos pos) {
+            int x = pos.getX() - min.getX(), y = pos.getY() - min.getY(), z = pos.getZ() - min.getZ();
+            for (int ny = Math.max(0, y - 1); ny <= Math.min(sizeY - 1, y + 1); ny++)
+                for (int nz = Math.max(0, z - 1); nz <= Math.min(sizeZ - 1, z + 1); nz++)
+                    for (int nx = Math.max(0, x - 1); nx <= Math.min(sizeX - 1, x + 1); nx++)
+                        if (cells.get((ny * sizeZ + nz) * sizeX + nx)) return true;
+            return false;
+        }
+    }
+    Reach reach(BitSet reached) { return new Reach(this, reached); }
+
+    BlockPos positionAt(int index, BlockPos.MutableBlockPos cursor) {
+        int row = index / sizeX;
+        return cursor.set(min.getX() + index % sizeX, min.getY() + row / sizeZ, min.getZ() + row % sizeZ);
     }
 
     /** Fully buried solids have no visible face; avoid sending seven rays into each terrain cell. */

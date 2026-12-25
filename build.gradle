@@ -2,6 +2,8 @@ plugins {
     id 'net.fabricmc.fabric-loom' version '1.17.14'
 }
 
+apply from: 'gradle/gametest-quarantine.gradle'
+
 def selectedVersion = providers.environmentVariable('BLINDSTONE_VERSION').getOrElse(project.mod_version)
 version = "${selectedVersion}+mc${project.minecraft_version}"
 group = 'com.evanchubbuck.blindstone'
@@ -65,6 +67,7 @@ loom {
     }
 }
 
+
 tasks.named('runSmoke') { standardInput = System.in }
 
 // The driver uses a separately installed production JAR. These utilities never enter that JAR.
@@ -83,10 +86,12 @@ tasks.register('prepareAdmission', JavaExec) {
         if (!serverJar.isFile()) throw new GradleException('Pinned extracted production server JAR is missing')
         def api = configurations.runtimeClasspath.files.find { it.name == "fabric-api-${project.fabric_version}.jar" }
         if (api == null) throw new GradleException('Pinned Fabric API umbrella JAR is missing')
-        def launch = [java: javaLauncher.get().executablePath.asFile.absolutePath,
+        def launch = [java: javaLauncher.get().metadata.installationPath.file('bin/java').asFile.absolutePath,
             classpath: (libraries + serverJar).collect { it.absolutePath }.join(File.pathSeparator),
             serverJar: serverJar.absolutePath, fabricApi: api.absolutePath,
             artifact: tasks.jar.archiveFile.get().asFile.absolutePath]
         layout.buildDirectory.file('admission-launch.json').get().asFile.text = groovy.json.JsonOutput.prettyPrint(groovy.json.JsonOutput.toJson(launch)) + '\n'
     }
 }
+
+apply from: 'gradle/gametest-attestation.gradle'

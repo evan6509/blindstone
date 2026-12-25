@@ -1,3 +1,5 @@
+> **Historical report.** See [current launch instructions and validation](PRIVATE_ALPHA_VALIDATION.md) for the guarded GameTests and disposable server runs.
+
 # Acceptance repair verified — 2026-10-24
 
 Cold-cache follow-up: [COLD_CACHE_PERFORMANCE.md](COLD_CACHE_PERFORMANCE.md) records the separate cold 1/2/4/8-viewer regression, profiling, source fixes and clean 151/151 validation. Earlier shared-region eight-viewer tables in this report are warm-cache evidence, not cold-start results.

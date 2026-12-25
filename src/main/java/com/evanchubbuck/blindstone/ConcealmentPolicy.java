@@ -33,6 +33,16 @@ public record ConcealmentPolicy(int minY, int maxY, int exteriorMinY, OrePolicy 
         return chunk == null || protects(chunk, pos.getX(), pos.getY(), pos.getZ());
     }
 
+    /** Only the pinned full opaque, non-emitting Nether ores can share engine lighting.
+     * Custom targets fall back to reconstruction, including any emitter or partial block. */
+    public boolean preservesNetherLight() {
+        return !terrainEnabled && ores.targets().stream().allMatch(block ->
+                (block == Blocks.ANCIENT_DEBRIS || block == Blocks.NETHER_QUARTZ_ORE
+                || block == Blocks.NETHER_GOLD_ORE || block == Blocks.GILDED_BLACKSTONE
+                || block == Blocks.GOLD_BLOCK) && block.getStateDefinition().getPossibleStates().stream()
+                .allMatch(state -> state.getLightEmission() == 0 && state.getLightDampening() == 15));
+    }
+
     /** Deterministic step at zero, deliberately independent of real terrain and seed. */
     public BlockState replacement(int y) {
         if (!terrainEnabled) return Blocks.NETHERRACK.defaultBlockState();

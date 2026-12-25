@@ -53,6 +53,9 @@ public final class PacketFilter {
         ServerLevel level();
         ConcealmentPolicy policy();
         boolean isAuthorized(BlockPos pos);
+        /** Only a nearby prediction correction needs a hidden position on the wire. */
+        default boolean needsCorrection(BlockPos pos) { return false; }
+        default void observed(Packet<?> packet, boolean filtered) { }
         /** Must require both authorization and a spawn delivered to this viewer. */
         boolean isEntityVisible(int entityId);
         Map<Integer, SectionVisibility> masks(ChunkPos chunk);
@@ -125,6 +128,12 @@ public final class PacketFilter {
         if (!context.level().getServer().isSameThread()) {
             throw new IllegalStateException("Outgoing filtering requires the owning server thread");
         }
+        Packet<?> result = filterOwned(packet, context);
+        context.observed(packet, result != packet);
+        return result;
+    }
+
+    private static @Nullable Packet<?> filterOwned(Packet<?> packet, Context context) {
         if (packet instanceof ClientboundBundlePacket bundle) {
             List<Packet<? super ClientGamePacketListener>> safe = new ArrayList<>();
             for (var child : bundle.subPackets()) addGamePacket(safe, filter(child, context));
@@ -139,7 +148,9 @@ public final class PacketFilter {
             return new ClientboundLightUpdatePacket(light.x(), light.z(), context.light(new ChunkPos(light.x(), light.z())));
         }
         if (packet instanceof ClientboundBlockUpdatePacket update) {
-            return new ClientboundBlockUpdatePacket(update.getPos().immutable(), authorized(context, update.getPos())
+            boolean visible = authorized(context, update.getPos());
+            if (!visible && !context.needsCorrection(update.getPos())) return null;
+            return new ClientboundBlockUpdatePacket(update.getPos().immutable(), visible
                     ? update.getBlockState() : context.policy().replacement(update.getPos().getY()));
         }
         if (packet instanceof ClientboundSectionBlocksUpdatePacket update) return section(update, context);
@@ -284,11 +295,13 @@ public final class PacketFilter {
             SectionPos current = SectionPos.of(pos);
             if (section[0] != null && !section[0].equals(current)) throw new IllegalStateException("Mixed section update");
             section[0] = current;
+            boolean visible = authorized(context, pos);
+            if (!visible && !context.needsCorrection(pos)) return;
             changes.add(SectionPos.sectionRelativePos(pos));
             output.setBlockState(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15,
-                    authorized(context, pos) ? state : context.policy().replacement(pos.getY()));
+                    visible ? state : context.policy().replacement(pos.getY()));
         });
-        return section[0] == null ? null : new ClientboundSectionBlocksUpdatePacket(section[0], changes, output);
+        return changes.isEmpty() ? null : new ClientboundSectionBlocksUpdatePacket(section[0], changes, output);
     }
 
     private static Packet<?> explosion(ClientboundExplodePacket source, Context context) {

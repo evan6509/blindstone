@@ -88,9 +88,11 @@ public final class LiveConnectionGameTests {
             var chest = new ChestBlockEntity(hidden, Blocks.CHEST.defaultBlockState());
             chest.setLevel(helper.getLevel());
             var callback = new CountDownLatch(1);
-            first.serverConnection.send(new ClientboundBundlePacket(List.of(original, ClientboundBlockEntityDataPacket.create(chest))),
+            var allowed = new ClientboundBlockUpdatePacket(hidden.atY(320), Blocks.AIR.defaultBlockState());
+            first.serverConnection.send(new ClientboundBundlePacket(List.of(original, ClientboundBlockEntityDataPacket.create(chest), allowed)),
                     future -> { if (future.isSuccess()) callback.countDown(); });
             second.serverConnection.send(original);
+            second.serverConnection.send(allowed);
             var firstPackets = flatten(first.awaitPacket());
             var secondPackets = flatten(second.awaitPacket());
             helper.assertTrue(callback.await(5, TimeUnit.SECONDS), "Actual TCP publication must complete its source callback");
@@ -98,8 +100,8 @@ public final class LiveConnectionGameTests {
                 helper.assertTrue(packets.size() == 1 && packets.getFirst() instanceof ClientboundBlockUpdatePacket,
                         "A concealed block entity must not survive actual encoded transport");
                 var update = (ClientboundBlockUpdatePacket) packets.getFirst();
-                helper.assertTrue(update != original && update.getBlockState().is(Blocks.STONE),
-                        "Independent real sockets must decode replacement terrain, not the shared source ore");
+                helper.assertTrue(update.getPos().equals(allowed.getPos()) && update.getBlockState().isAir(),
+                        "Only the public control should survive on both sockets");
             }
             helper.assertTrue(original.getBlockState().is(Blocks.DIAMOND_ORE), "The original shared packet must remain unchanged");
             first.assertConnected(helper);
@@ -210,7 +212,7 @@ public final class LiveConnectionGameTests {
                                 }
                             });
                         }
-                    }).bind(InetAddress.getLoopbackAddress(), 0).syncUninterruptibly().channel();
+                    }).bind(InetAddress.getLoopbackAddress(), 25467).syncUninterruptibly().channel();
             Connection client = null;
             ServerPlayer created = null;
             try {
@@ -219,6 +221,8 @@ public final class LiveConnectionGameTests {
                 connected.channel().eventLoop().submit(() -> connected.channel().pipeline().replace(
                         "encoder", "outbound_config", new UnconfiguredPipelineHandler.Outbound())).syncUninterruptibly();
                 if (!ready.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("Loopback server did not accept the TCP client");
+                // Release the fixed guarded listener immediately. Established peers stay open.
+                listener.close().syncUninterruptibly();
                 serverConnection = accepted.get();
                 clientConnection = client;
                 var profile = new GameProfile(UUID.randomUUID(), "blindstone_tcp");
@@ -252,7 +256,7 @@ public final class LiveConnectionGameTests {
                 if (serverConnection.isMemoryConnection() || clientConnection.isMemoryConnection())
                     throw new IllegalStateException("TCP fixture unexpectedly used a local in-memory channel");
             } catch (Throwable failure) {
-                if (created != null) { runtime.remove(created); created.discard(); }
+                if (created != null) { runtime.remove(created); TestPlayers.discard(created); }
                 if (client != null) client.disconnect(Component.literal("TCP fixture initialization failed"));
                 var incoming = accepted.get();
                 if (incoming != null) incoming.disconnect(Component.literal("TCP fixture initialization failed"));
@@ -276,7 +280,7 @@ public final class LiveConnectionGameTests {
         @Override public void close() {
             if (!closed.compareAndSet(false, true)) return;
             runtime.remove(player);
-            player.discard();
+            TestPlayers.discard(player);
             serverConnection.disconnect(Component.literal("TCP integration fixture complete"));
             clientConnection.disconnect(Component.literal("TCP integration fixture complete"));
             listener.close().syncUninterruptibly();

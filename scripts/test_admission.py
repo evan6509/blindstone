@@ -21,6 +21,8 @@ import traceback
 import uuid
 import zlib
 
+import guarded_java
+
 ROOT = Path(__file__).resolve().parents[1]
 MAX_FRAME = 8 * 1024 * 1024
 
@@ -109,9 +111,47 @@ def palette(reader, entries, local_max):
     return [values[i] for i in indices] if values is not None else indices
 
 
+class MiningProbe:
+    """Record the first decoded transition at each watched cell in chunk (0, 0)."""
+    def __init__(self, cells):
+        self.events = {pos: [] for pos in cells}
+        self.acks = {}
+        self.deltas = 0
+        self.last_chunk = None
+        self.sections = {}
+        for x, y, z in self.events:
+            assert 0 <= x < 16 and 0 <= z < 16 and 0 <= y < 64
+            index = ((y & 15) << 8) | (z << 4) | x
+            self.sections.setdefault(y >> 4, {})[index] = (x, y, z)
+
+    def record(self, pos, state, source):
+        history = self.events.get(pos)
+        if history is None:
+            return
+        if source != "chunk":
+            self.deltas += 1
+        if not history or history[-1][1] != state:
+            history.append((time.monotonic(), state, source))
+
+    def latest(self, pos):
+        history = self.events[pos]
+        return history[-1][1] if history else None
+
+    def section(self, section_y, states):
+        for index, pos in self.sections.get(section_y, {}).items():
+            self.record(pos, states[index], "chunk")
+
+
 class Bot:
-    def __init__(self, port, name, metadata):
+    def __init__(self, port, name, metadata, view_distance=2, mining=None):
         self.name, self.meta = name, metadata
+        self.mining = mining
+        self.view_distance = view_distance
+        self.received_bytes = 0
+        self.first_chunk_ms = None
+        self.sample_updates = []
+        self.sample_history = []
+        self.visited_chunks = set()
         self.phase = "login"
         self.counts = Counter()
         self.registries = {}
@@ -134,6 +174,10 @@ class Bot:
         self.compression = -1
         self.started = time.monotonic()
         self.sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        if mining:
+            # Rotation and action are back-to-back. Delayed ACKs on the first
+            # write should not hold the second one in the client TCP buffer.
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.sock.settimeout(1)
         self.lock = threading.Lock()
         self.send_raw(0, varint(metadata["protocol"]) + string("localhost") + struct.pack(">H", port) + varint(2))
@@ -162,6 +206,7 @@ class Bot:
                 continue
             if not part:
                 raise EOFError("Server closed socket")
+            self.received_bytes += len(part)
             data.extend(part)
         return bytes(data)
 
@@ -239,7 +284,7 @@ class Bot:
             elif name == "login_finished":
                 self.send("login_acknowledged")
                 self.phase = "configuration"
-                self.send("client_information", string("en_us") + b"\x02\x00\x01\x00\x01\x00\x01\x00")
+                self.send("client_information", string("en_us") + bytes([self.view_distance]) + b"\x00\x01\x00\x01\x00\x01\x00")
         elif self.phase == "configuration":
             if name == "select_known_packs":
                 # Claim no local packs: require complete network registry entries, not shared server state.
@@ -268,11 +313,9 @@ class Bot:
                     r.vint()
                 r.read(3)
                 self.spawn_info(r)
-                self.send("player_loaded")
             elif name == "respawn":
                 self.spawn_info(r)
                 self.respawns.append(self.dimension)
-                self.send("player_loaded")
             elif name == "player_position":
                 teleport = r.vint()
                 position = tuple(r.number("d") for _ in range(3))
@@ -281,12 +324,41 @@ class Bot:
                 flags = r.number("i")
                 self.position = tuple(value + self.position[i] if flags & (1 << i) else value for i, value in enumerate(position))
                 self.rotation = tuple(value + self.rotation[i] if flags & (1 << (3 + i)) else value for i, value in enumerate(rotation))
-                self.send("accept_teleportation", varint(teleport) + struct.pack(">dddff", *self.position, *self.rotation))
+                response = varint(teleport) + struct.pack(">dddff", *self.position, *self.rotation)
+                if self.loading:
+                    # A loopback client can otherwise acknowledge initial placement repeatedly
+                    # before the server has even ticked this connection once.
+                    self.spawn_ack = response
+                else:
+                    self.send("accept_teleportation", response)
             elif name == "post_effects":
                 self.effects.append([r.text() for _ in range(r.vint())])
                 r.end()
             elif name == "set_time":
                 self.game_time = r.number("q")
+            elif name == "block_changed_ack" and self.mining:
+                self.mining.acks[r.vint()] = time.monotonic()
+                r.end()
+            elif name == "block_update":
+                pos = r.number("Q")
+                state = r.vint()
+                r.end()
+                if pos == (8 << 38 | 8 << 12 | 20):
+                    self.sample_updates.append((time.monotonic(), state))
+                if self.mining:
+                    self.mining.record((pos >> 38, pos & 4095, (pos >> 12) & 0x3ffffff), state, name)
+            elif name == "section_blocks_update":
+                section = r.number("Q")
+                count = r.vint()
+                assert 0 <= count <= 4096
+                for _ in range(count):
+                    entry = r.vint()  # Positive packed state/local position fits in 32 bits on this pin.
+                    if section == 1 and (entry & 4095) == (8 << 8 | 8 << 4 | 4):
+                        self.sample_updates.append((time.monotonic(), entry >> 12))
+                    if self.mining and section in self.mining.sections:
+                        self.mining.record(((entry >> 8) & 15, (section << 4) | (entry & 15),
+                                            (entry >> 4) & 15), entry >> 12, name)
+                r.end()
             elif name == "chunk_batch_start":
                 assert self.batch_chunks is None, "Nested chunk batch"
                 self.batch_chunks = 0
@@ -310,6 +382,8 @@ class Bot:
         _, data = self.registries["minecraft:dimension_type"][type_id]
         self.min_y, self.height = data["min_y"], data["height"]
         self.samples = {}
+        self.loading = True
+        self.spawn_ack = None
 
     def chunk(self, r):
         x, z = r.number("i"), r.number("i")
@@ -323,6 +397,8 @@ class Bot:
             states = palette(sections, 4096, 8)
             palette(sections, 64, 3)
             if x == 0 and z == 0:
+                if self.mining:
+                    self.mining.section(y >> 4, states)
                 for sample_y in (20, 22):
                     if y <= sample_y < y + 16:
                         sample[sample_y] = states[((sample_y & 15) << 8) | (8 << 4) | 8]
@@ -339,8 +415,20 @@ class Bot:
                 assert r.vint() == 2048, "Invalid light array"
                 r.read(2048)
         r.end()
+        if self.loading:
+            if self.spawn_ack is not None:
+                self.send("accept_teleportation", self.spawn_ack)
+                self.spawn_ack = None
+            self.send("player_loaded")
+            self.loading = False
+        if self.mining:
+            self.mining.last_chunk = time.monotonic()
+        self.visited_chunks.add((x, z))
+        if self.first_chunk_ms is None:
+            self.first_chunk_ms = round(1000 * (time.monotonic() - self.started), 2)
         self.chunks += 1
         if sample:
+            self.sample_history.append((time.monotonic(), sample[20], sample[22]))
             self.samples = sample
 
     def check(self):
@@ -353,6 +441,8 @@ class Bot:
 
     def report(self):
         return {"name": self.name, "seconds": round(time.monotonic() - self.started, 3),
+                "received_bytes": self.received_bytes, "first_chunk_ms": self.first_chunk_ms,
+                "sample_updates": len(self.sample_updates), "unique_xz_chunks": len(self.visited_chunks),
                 "packets": dict(sorted(self.counts.items())), "registry_entries": {k: len(v) for k, v in self.registries.items()},
                 "custom_payload_ids": sorted(self.payloads), "chunks": self.chunks, "keepalives": self.keepalives,
                 "effects": self.effects, "respawn_dimensions": self.respawns, "pack_responses": self.pack_responses,
@@ -370,12 +460,177 @@ def until(predicate, bots=(), timeout=40):
     raise AssertionError("Admission fixture condition timed out")
 
 
+def checkpoint(label, trial, console, lines, run):
+    start = len(lines)
+    console("tick query")
+    trial[label] = [line.split("]: ", 1)[-1].strip() for line in lines[start:]
+                    if "ms" in line and "HARNESS_" not in line]
+    assert any("P95:" in line for line in trial[label]), "Missing server tick sample"
+    if not trial["baseline"]:
+        console("blindstone report")
+        report = json.loads((run / "config/blindstone-reports/latest.json").read_text())
+        trial[label + "_runtime"] = {k: report[k] for k in ("activeViewers", "trackedChunks", "backlog", "timings")}
+
+
+def travel_destinations(count, natural):
+    # Separate the two fronts by 48 chunks so they share no lighting or view halos.
+    return [24 if not natural or index % 2 == 0 else -24 for index in range(count)]
+
+
+def mining_sites(y):
+    # Three separated openings on each wall of a 7x7 room, within creative reach.
+    # The direction byte identifies the side of the wall facing the player.
+    for lateral in (8, 6, 10):
+        yield (lateral, y, 4), (lateral, y, 3), 3
+        yield (12, y, lateral), (13, y, lateral), 4
+        yield (lateral, y, 12), (lateral, y, 13), 2
+        yield (4, y, lateral), (3, y, lateral), 5
+
+
+def start_mining(bot, wall, face, sequence):
+    x, y, z = wall
+    # Creative START_DESTROY_BLOCK. Include rotation toward the clicked block,
+    # but leave the actual break and synchronization to the server.
+    yaw = math.degrees(math.atan2(8 - x, z - 8))
+    pitch = math.degrees(math.atan2(0.12, math.hypot(x - 8, z - 8)))
+    bot.send("move_player_rot", struct.pack(">ffB", yaw, pitch, 1))
+    body = varint(0) + struct.pack(">QB", x << 38 | z << 12 | y, face) + varint(sequence)
+    sent = time.monotonic()
+    bot.send("player_action", body)
+    return sent
+
+
+def mining_trial(args, port, meta, run, result, bots, console, lines):
+    count = args.mining_viewers
+    stone, air, diamond = (meta["blocks"][block] for block in ("stone", "air", "diamond_ore"))
+    expected = diamond if args.baseline else stone
+    result["mining"] = trial = {
+        "viewers": count, "miners": count - 1, "view_distance": args.view_distance,
+        "seed": 984211, "baseline": args.baseline, "samples": [],
+        "timing": "monotonic client action send to decoded PLAY packets, including TCP and server scheduling",
+    }
+    # Fresh rooms avoid measuring repeated edits to an ore already known to the miner.
+    floors = range(4, 4 + 8 * (count - 1), 4)
+    sites = {y: list(mining_sites(y + 1)) for y in floors}
+    cells = {(8, y + 1, 8) for y in floors}
+    for y, targets in sites.items():
+        commands = [f"fill 5 {y} 5 11 {y+2} 11 minecraft:air"]
+        verify = "execute"
+        for wall, ore, _ in targets:
+            cells.update((wall, ore))
+            xyz = " ".join(map(str, ore))
+            commands.append(f"setblock {xyz} minecraft:diamond_ore")
+            verify += f" if block {xyz} minecraft:diamond_ore"
+        marker = f"ROOM_{y}_READY"
+        console("\n".join(commands + [verify + " run say " + marker]))
+        assert any(marker in line for line in lines), f"Missing ore fixture at floor {y}"
+    for i in range(count):
+        bots.append(Bot(port, f"Mine{i}", meta, args.view_distance, MiningProbe(cells)))
+    observer, *miners = bots
+    until(lambda: all((0, 0) in b.visited_chunks and not b.loading for b in bots), bots, timeout=90)
+    if not args.baseline:
+        assert all(all(len(h) == 1 and h[0][1] == stone for h in b.mining.events.values()) for b in bots), \
+            "A sealed cell was not stone on initial delivery"
+    result["checks"].append("all rooms verified on server and fixture chunk decoded by each client")
+
+    for stage in range(2):
+        rooms = floors[stage::2]
+        console("\n".join(f"tp {b.name} 8.5 {y} 8.5" for b, y in zip(miners, rooms)))
+        until(lambda: all(b.position == (8.5, y, 8.5) and b.mining.latest((8, y + 1, 8)) == air
+                          for b, y in zip(miners, rooms)), bots, timeout=60)
+        # A client can have the central area while still decoding a full stream
+        # of outer chunks. Wait for a quiet interval before starting the timer.
+        label = f"round_{stage + 1}"
+        warmup = time.monotonic()
+        until(lambda: all(len(b.visited_chunks) >= (2 * args.view_distance - 1) ** 2
+                          and b.mining.last_chunk is not None
+                          and time.monotonic() - max(warmup, b.mining.last_chunk) >= 3 for b in bots),
+              bots, timeout=90)
+        started = time.monotonic()
+        trial[label + "_warmup_seconds"] = round(started - warmup, 3)
+        trial[label + "_warmup_unique_chunks"] = [len(b.visited_chunks) for b in bots]
+        start_bytes = [b.received_bytes for b in bots]
+        for index in range(12):
+            sequence = 12 * stage + index + 1
+            burst = time.monotonic()
+            actions = []
+            for b, y in zip(miners, rooms):
+                wall, ore, face = sites[y][index]
+                assert b.mining.latest(wall) == stone
+                assert [s for _, s, _ in b.mining.events[ore]] == [expected], \
+                    f"{b.name} had unexpected ore data before action {sequence}"
+                actions.append((b, wall, ore, start_mining(b, wall, face, sequence)))
+
+            def ready():
+                return all(sequence in b.mining.acks and b.mining.latest(wall) == air
+                           and b.mining.latest(ore) == diamond for b, wall, ore, _ in actions)
+
+            try:
+                until(ready, bots, timeout=15)
+            except AssertionError:
+                trial["incomplete"] = [{"miner": b.name, "sequence": sequence, "ack": sequence in b.mining.acks,
+                                        "wall": b.mining.latest(wall), "ore": b.mining.latest(ore)}
+                                       for b, wall, ore, _ in actions]
+                raise
+            for b, wall, ore, sent in actions:
+                ack = b.mining.acks[sequence]
+                opened = next(t for t, state, _ in b.mining.events[wall] if state == air)
+                assert min(ack, opened) >= sent
+                sample = {"miner": b.name, "sequence": sequence, "ack_ms": round(1000 * (ack - sent), 3),
+                          "open_ms": round(1000 * (opened - sent), 3)}
+                if not args.baseline:
+                    revealed, source = next((t, kind) for t, state, kind in b.mining.events[ore] if state == diamond)
+                    assert revealed >= sent
+                    sample.update(reveal_ms=round(1000 * (revealed - sent), 3), source=source)
+                trial["samples"].append(sample)
+            # Closed-loop load. Slow reveals extend the run and never get dropped.
+            time.sleep(max(0, args.observe_seconds / 24 - (time.monotonic() - burst)))
+        trial[label + "_seconds"] = round(time.monotonic() - started, 3)
+        trial[label + "_bytes"] = [b.received_bytes - old for b, old in zip(bots, start_bytes)]
+        checkpoint(label, trial, console, lines, run)
+
+    until(lambda: all(b.keepalives for b in bots), bots, timeout=40)
+    trial["observer_deltas"] = observer.mining.deltas
+    if args.baseline:
+        for targets in sites.values():
+            for wall, ore, _ in targets:
+                assert observer.mining.latest(wall) == air and observer.mining.latest(ore) == diamond
+        result["checks"].append("unfiltered observer received every excavated opening and the real ore")
+    else:
+        assert not observer.mining.deltas, "Distant observer received buried edit coordinates"
+        assert all([state for _, state, _ in h] == [stone] for h in observer.mining.events.values()), \
+            "Distant observer learned hidden content in a chunk"
+        result["checks"].append("distant observer received neither ore, room air nor buried updates")
+    result["checks"].append("all miners received acknowledgments, opened walls and real ore at fresh sites")
+    for metric in (["ack_ms", "open_ms"] if args.baseline else ["ack_ms", "open_ms", "reveal_ms"]):
+        values = sorted(sample[metric] for sample in trial["samples"])
+        trial[metric] = {f"p{p}": values[math.ceil(len(values) * p / 100) - 1] for p in (50, 95, 99, 100)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--accept-eula", required=True, action="store_true",
+                        help="Accept the Minecraft EULA for this disposable local server only")
     parser.add_argument("--observe-seconds", type=int, default=20)
     parser.add_argument("--artifact", type=Path, help="Optional production artifact, e.g. a recorded pre-fix JAR for RED verification")
     parser.add_argument("--development-denial", action="store_true", help="Negative control: verify isolated development mode still denies outside clients")
+    trials = parser.add_mutually_exclusive_group()
+    trials.add_argument("--trial-viewers", type=int, choices=(2, 4, 8), help="Separate travel and return trial")
+    trials.add_argument("--mining-viewers", type=int, choices=(2, 4, 8),
+                        help="One distant observer plus creative miners, 24 actions each over at least --observe-seconds")
+    parser.add_argument("--view-distance", type=int, default=6, choices=range(2, 11))
+    parser.add_argument("--natural", action="store_true",
+                        help="Use normal Overworld generation and split the travel trial into two groups")
+    parser.add_argument("--baseline", action="store_true", help="Omit Blindstone only for a disposable load control")
     args = parser.parse_args()
+    if not __debug__:
+        parser.error("Assertions must be enabled for admission tests")
+    load_test = args.trial_viewers or args.mining_viewers
+    if args.natural and not load_test:
+        parser.error("--natural requires a travel or mining trial")
+    if (args.baseline and not load_test) or (load_test and args.development_denial):
+        parser.error("Baseline requires a load trial and trials exclude the development denial control")
+    distance = args.view_distance if load_test else 2
     assert 16 <= args.observe_seconds <= 120
     meta = json.loads((ROOT / "build/admission-metadata.json").read_text())
     launch = json.loads((ROOT / "build/admission-launch.json").read_text())
@@ -384,7 +639,7 @@ def main():
     assert meta["minecraft"] == "26.3"
     run = ROOT / "build/admission" / str(uuid.uuid4())
     (run / "mods").mkdir(parents=True)
-    for path in (launch["artifact"], launch["fabricApi"]):
+    for path in ([launch["fabricApi"]] if args.baseline else [launch["artifact"], launch["fabricApi"]]):
         shutil.copy2(path, run / "mods")
     (run / "eula.txt").write_text("eula=true\n")
     # Reserve an ephemeral loopback address. The short close/bind race is detected by readiness failure.
@@ -392,14 +647,16 @@ def main():
         reserved.bind(("127.0.0.1", 0))
         port = reserved.getsockname()[1]
     flat = {"biome": "minecraft:plains", "layers": [{"block": "minecraft:stone", "height": 144}], "structure_overrides": []}
+    terrain = "normal" if args.natural else "flat"
+    generator = {} if args.natural else flat
     (run / "server.properties").write_text(
-        f"server-ip=127.0.0.1\nserver-port={port}\nonline-mode=false\nenforce-secure-profile=false\n"
-        "level-type=minecraft:flat\ngamemode=creative\nview-distance=2\nsimulation-distance=2\n"
-        "spawn-protection=0\nmax-players=3\nallow-flight=true\nnetwork-compression-threshold=256\nwhite-list=false\n"
+        f"use-native-transport=false\nserver-ip=127.0.0.1\nserver-port={port}\nonline-mode=false\nenforce-secure-profile=false\n"
+        f"level-type=minecraft:{terrain}\nlevel-seed=984211\ngamemode=creative\nview-distance={distance}\nsimulation-distance=2\n"
+        "spawn-protection=0\nmax-players=10\nallow-flight=true\nnetwork-compression-threshold=256\nwhite-list=false\n"
         "enable-query=false\nenable-rcon=false\naccepts-transfers=false\n"
         "resource-pack=https://example.invalid/blindstone-fixture.zip\nrequire-resource-pack=false\n"
         "bug-report-link=https://example.invalid/bugs\n"
-        "generator-settings=" + json.dumps(flat) + "\n")
+        "generator-settings=" + json.dumps(generator) + "\n")
     command = [launch["java"], "-Xms256M", "-Xmx2G", "-Dfabric.development=false",
                "-Dfabric.gameJarPath=" + launch["serverJar"], "-cp", launch["classpath"],
                "net.fabricmc.loader.impl.launch.knot.KnotServer", "nogui"]
@@ -411,8 +668,13 @@ def main():
               "mode": "installed production JAR; loopback TCP; offline authentication; no proxy; headless",
               "artifact_sha256": hashlib.sha256(Path(launch["artifact"]).read_bytes()).hexdigest(),
               "command": command, "port": port, "observation_seconds": args.observe_seconds, "checks": checks}
+    result["terrain"] = terrain
     result["development_denial_control"] = args.development_denial
-    process = subprocess.Popen(command, cwd=run, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    guard = run / "guard"
+    if args.baseline:
+        result["mode"] = f"Fabric API only, disposable {terrain} world control"
+        result["artifact_sha256"] = None
+    process = subprocess.Popen(guarded_java.command(command[0], command[1:], port, guard), cwd=run, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, text=True, bufsize=1)
 
     def read_log():
@@ -438,16 +700,8 @@ def main():
     try:
         until(lambda: any("Done (" in line for line in lines) or process.poll() is not None, timeout=90)
         assert process.poll() is None, "Server failed to reach readiness; see server.log"
-        if args.development_denial:
-            bot = Bot(port, "BlindstoneDenied", meta)
-            bots.append(bot)
-            until(lambda: bot.error is not None, timeout=20)
-            assert "Blindstone isolated development tests" in bot.error and bot.chunks == 0, bot.error
-            checks.append("isolated development mode rejects ordinary external login before world delivery")
-        else:
-            console("blindstone status")
-            assert any("ENFORCING" in line and "OPEN" in line for line in lines), "Normal protection/admission not active"
-            console("setworldspawn 0 80 0")
+        if not args.development_denial:
+            console("setworldspawn 0 160 0" if args.natural else "setworldspawn 0 80 0")
             console("gamerule minecraft:respawn_radius 0")
             console("gamerule minecraft:spawn_mobs false")
             console("forceload add 0 0")
@@ -456,6 +710,93 @@ def main():
                 if any("HARNESS_CHUNK_READY" in line for line in lines):
                     break
             assert any("HARNESS_CHUNK_READY" in line for line in lines), "Fixture chunk did not load"
+        if args.natural:
+            # Keep spawn safe and seal only the test site. Surrounding terrain, caves,
+            # structures, biomes and lighting come from the normal world generator.
+            console("setblock 0 159 0 minecraft:stone")
+            if args.mining_viewers:
+                console(f"fill 2 3 2 14 {8 * (args.mining_viewers - 1) + 3} 14 minecraft:stone")
+            else:
+                console("fill 6 19 6 10 24 10 minecraft:stone")
+        if args.mining_viewers:
+            mining_trial(args, port, meta, run, result, bots, console, lines)
+        elif args.trial_viewers:
+            result["trial"] = trial = {"viewers": args.trial_viewers, "view_distance": distance,
+                                       "seed": 984211, "baseline": args.baseline}
+            console("fill 7 21 7 9 23 9 minecraft:air")
+            console("setblock 8 20 8 minecraft:diamond_ore")
+            for i in range(args.trial_viewers):
+                bots.append(Bot(port, f"Trial{i}", meta, distance))
+            expected = meta["blocks"]["diamond_ore" if args.baseline else "stone"]
+            until(lambda: all(b.samples.get(20) == expected for b in bots), bots, timeout=90)
+            expected_air = meta["blocks"]["air" if args.baseline else "stone"]
+            assert all(b.samples.get(22) == expected_air for b in bots)
+            checks.append("all trial clients received the expected buried ore and room representation")
+
+            until(lambda: all(len(b.visited_chunks) >= (2 * distance - 1) ** 2 for b in bots), bots, timeout=90)
+            checkpoint("join", trial, console, lines, run)
+            # Let the outer view finish streaming before measuring hidden changes.
+            time.sleep(12)
+            checkpoint("idle", trial, console, lines, run)
+            # Independent distant edits with a real unfiltered positive control.
+            edits_start = len(lines)
+            for i in range(20):
+                block = "redstone_block" if i % 2 == 0 else "diamond_ore"
+                console(f"setblock 8 20 8 minecraft:{block}")
+                time.sleep(0.2)
+            assert sum("Changed the block at 8, 20, 8" in line for line in lines[edits_start:]) == 20
+            checkpoint("edits", trial, console, lines, run)
+            if args.baseline:
+                until(lambda: all(len(b.sample_updates) == 20 for b in bots), bots)
+            else:
+                assert all(not b.sample_updates for b in bots), "Unexpected hidden edit coordinates"
+            checks.append("twenty hidden edits checked on every TCP connection")
+            destinations = travel_destinations(len(bots), args.natural)
+            trial["destination_chunks_x"] = destinations
+            if args.natural:
+                console("\n".join(f"tp {b.name} {cx * 16 + 0.5} 160 0.5" for b, cx in zip(bots, destinations)))
+            else:
+                console("tp @a 384.5 80 0.5")
+            until(lambda: all((cx, 0) in b.visited_chunks for b, cx in zip(bots, destinations)), bots, timeout=90)
+            checkpoint("travel", trial, console, lines, run)
+            until(lambda: all(b.keepalives for b in bots), bots, timeout=40)
+            until(lambda: all(sum(abs(x - cx) <= distance + 1 for x, z in b.visited_chunks) >= (2 * distance - 1) ** 2
+                              for b, cx in zip(bots, destinations)), bots, timeout=90)
+            time.sleep(12)
+            checkpoint("settled", trial, console, lines, run)
+            for b in bots:
+                b.check()
+                assert len(b.sample_updates) == (20 if args.baseline else 0)
+                if not args.baseline:
+                    assert all((ore, air) == (expected, expected_air) for _, ore, air in b.sample_history)
+            trial["distant_updates"] = [len(b.sample_updates) for b in bots]
+            checks.append("all trial clients traveled to new chunks and answered keepalives")
+            console("execute if block 8 20 8 minecraft:diamond_ore if block 8 22 8 minecraft:air run say SOURCE_INTACT")
+            assert any("SOURCE_INTACT" in line for line in lines)
+            checks.append("server still has diamond ore and air after travel")
+            # Includes command scheduling, teleport, cold chunk delivery, TCP and client decoding.
+            started = time.monotonic()
+            console("tp @a 8.5 21 8.5")
+
+            def first_reveal(bot):
+                return next((t for t, ore, air in bot.sample_history if t >= started and
+                             (ore, air) == (meta["blocks"]["diamond_ore"], meta["blocks"]["air"])), None)
+
+            until(lambda: all(first_reveal(b) is not None for b in bots), bots, timeout=90)
+            trial["return_to_room_ms"] = [round((first_reveal(b) - started) * 1000, 2) for b in bots]
+            checks.append("all clients received real ore and air after entering the room")
+        elif args.development_denial:
+            # Vanilla prints "Done" before the server-started hooks and first command tick.
+            console("blindstone status")
+            assert any("DEVELOPMENT_ONLY" in line and "DENIED" in line for line in lines)
+            bot = Bot(port, "BlindstoneDenied", meta)
+            bots.append(bot)
+            until(lambda: bot.error is not None, timeout=20)
+            assert "Blindstone isolated development tests" in bot.error and bot.chunks == 0, bot.error
+            checks.append("isolated development mode rejects ordinary external login before world delivery")
+        else:
+            console("blindstone status")
+            assert any("ENFORCING" in line and "OPEN" in line for line in lines), "Normal protection/admission not active"
             console("fill 7 20 7 9 23 9 minecraft:air")
             console("setblock 8 20 8 minecraft:diamond_ore")
             console("execute if block 8 20 8 minecraft:diamond_ore run say HARNESS_ORE_READY")
@@ -489,7 +830,7 @@ def main():
                 console(f"execute in minecraft:{dimension} run tp BlindstoneOne 0.5 80 0.5")
                 until(lambda: first.dimension == "minecraft:" + dimension and first.chunks > before_chunks, bots)
             until(lambda: concealed(first), bots)
-            checks.append("leave protected dimension and return through real respawn/teleport placement")
+            checks.append("travel to the ore-protected Nether and return through real respawn/teleport placement")
             before_chunks = (first.chunks, second.chunks)
             console("blindstone reload")
             until(lambda: first.chunks > before_chunks[0] and second.chunks > before_chunks[1], bots)
@@ -513,6 +854,7 @@ def main():
             checks.append("same identity disconnect/rejoin performs a new full admission and conceals the former underground view")
             console("blindstone status")
             console("blindstone report")
+        result["movement_corrections"] = sum("moved too quickly!" in line for line in lines)
         result["status"] = "PASS"
     except Exception as error:
         result["status"] = "FAIL"
@@ -526,12 +868,17 @@ def main():
             process.stdin.write("stop\n")
             process.stdin.flush()
             try:
-                process.wait(timeout=20)
+                process.wait(timeout=120 if args.natural else 20)
             except subprocess.TimeoutExpired:
                 process.terminate()
                 process.wait(timeout=10)
         logger.join(3)
         result["server_exit"] = process.returncode
+        try:
+            guarded_java.audit(guard, port, require_bind=True)
+        except (OSError, ValueError) as failure:
+            result["status"] = "FAIL"
+            result["network_failure"] = str(failure)
         (run / "result.json").write_text(json.dumps(result, indent=2) + "\n")
         print(json.dumps({"status": result["status"], "checks": checks, "result": str(run / "result.json")}, indent=2), flush=True)
     return 0 if result["status"] == "PASS" and result["server_exit"] == 0 else 1

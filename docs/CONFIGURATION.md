@@ -1,6 +1,6 @@
 # Configuration and administration
 
-Development configuration update: optional schema-2 `ore` and `netherOre` objects migrate absent legacy fields to explicit defaults. Each has `enabled`, exclusive `maxBlockHeight`, `updateRadius` (0–4), and ordered `targets` (1–64 namespaced IDs/tags, optional `!` exclusion). Unknown IDs/tags and air targets fail world validation. `ore` defaults to vanilla Overworld ore tags and raw copper/iron/gold; `netherOre` targets debris, quartz, Nether gold, gilded blackstone and gold blocks. Heights default to 256/128; the Overworld ore band also intersects `protectedMaxY`. Radius defaults to 2 and schedules nearby fresh sight after edits; it never grants permission or replaces the mandatory geometry invalidation. Changing resolved target/height rules with active viewers requires disconnecting them; radius-only reloads invalidate pending jobs. See [unaccepted checkpoint and limitations](ORE_PERFORMANCE_CHECKPOINT.md).
+Development configuration update: optional schema-2 `ore` and `netherOre` objects migrate absent legacy fields to explicit defaults. Each has `enabled`, exclusive `maxBlockHeight`, `updateRadius` (0–4), and ordered `targets` (1–64 namespaced IDs/tags, optional `!` exclusion). Unknown IDs/tags and air targets fail world validation. `ore` defaults to vanilla Overworld ore tags and raw copper/iron/gold; `netherOre` targets debris, quartz, Nether gold, gilded blackstone and gold blocks. Heights default to 256/128; the Overworld ore band also intersects `protectedMaxY`. Radius defaults to 2 and schedules nearby fresh sight after edits; it never grants permission or replaces the mandatory geometry invalidation. Changing resolved target/height rules with active viewers requires disconnecting them; radius-only reloads invalidate pending jobs. See [current validation](PRIVATE_ALPHA_VALIDATION.md).
 
 Normal startup runs the private alpha after mandatory hooks and configuration validate. The isolated `-Dblindstone.development=true` test mode keeps player admission denied. Graphical-client acceptance and SMP capacity are separate from configuration readiness.
 
@@ -35,13 +35,44 @@ When the runtime initializes, it creates `config/blindstone.json` if absent. Def
     "maxWorkNanosPerTick": 5000000,
     "maxMaskBytes": 67108864,
     "movementDeliveryDeadlineTicks": 20
+  },
+  "ore": {
+    "enabled": true,
+    "maxBlockHeight": 256,
+    "updateRadius": 2,
+    "targets": [
+      "#c:ores",
+      "#minecraft:coal_ores",
+      "#minecraft:copper_ores",
+      "#minecraft:iron_ores",
+      "#minecraft:gold_ores",
+      "#minecraft:redstone_ores",
+      "#minecraft:lapis_ores",
+      "#minecraft:diamond_ores",
+      "#minecraft:emerald_ores",
+      "minecraft:raw_copper_block",
+      "minecraft:raw_iron_block",
+      "minecraft:raw_gold_block"
+    ]
+  },
+  "netherOre": {
+    "enabled": true,
+    "maxBlockHeight": 128,
+    "updateRadius": 2,
+    "targets": [
+      "minecraft:ancient_debris",
+      "minecraft:nether_quartz_ore",
+      "minecraft:nether_gold_ore",
+      "minecraft:gilded_blackstone",
+      "minecraft:gold_block"
+    ]
   }
 }
 ```
 
 ## Policy settings
 
-Every field shown above is required. Unknown, duplicate, missing, mistyped, fractional integer, and unsupported values are rejected. Comments and trailing JSON documents are invalid. The file is limited to 64 KiB. There is no `enabled`, bypass, automatic fallback, or custom replacement-block setting in this schema.
+The two ore objects may be omitted for migration. All other fields shown above are required. Unknown, duplicate, missing, mistyped, fractional integer, and unsupported values are rejected. Comments and trailing JSON documents are invalid. The file is limited to 64 KiB. Each ore policy has its own `enabled` field. There is no top-level bypass, automatic fallback or custom replacement-block setting.
 
 | Field | Accepted behavior |
 | --- | --- |
@@ -86,11 +117,15 @@ These are private-alpha limits, not measured SMP capacity. Lowering a limit can 
 
 One resumable sight job is retained per viewer. Camera, ray, candidate, and shape cursors survive work exhaustion; a later step resumes rather than rescanning the same near blocks indefinitely. Fresh body safety is evaluated independently. Viewer scheduling rotates, and chunk/geometry/lifecycle changes invalidate affected work. Visibility plans and incremental light jobs keep separate bounded progress. Frozen plans coalesce newer desired knowledge until matching light is ready; batch publication preserves callback/order semantics.
 
-At range 8, a full visibility snapshot contains at most 6859 cells; at range 16, at most 42875. A smaller configured snapshot budget can therefore reject a range that is otherwise syntactically valid. Temporary snapshots, geometry objects, entity IDs, and collection overhead are separate from `maxMaskBytes`. Mask accounting reserves 1024 bytes per protected section per tracked chunk for delivered and pending bit payloads; default bounds reserve 24 protected sections.
+At range 8, a full visibility snapshot contains at most 6859 cells; at range 16, at most 42875. A smaller configured snapshot budget can therefore reject a range that is otherwise syntactically valid. Temporary snapshots, geometry objects, entity IDs, and collection overhead are separate from `maxMaskBytes`. A chunk first incurs a mask reservation when private knowledge is recorded. The reservation covers 1024 bytes per eligible section for pending and delivered bits, or 24 KiB for a default Overworld chunk. Tracking an entirely undiscovered chunk uses no reservation. Forgetting a chunk or resetting the session releases its reservation.
+
+When an active queue fills, the runtime keeps one retry key per affected tracked chunk. The backlog includes these keys. The first chunk batch has priority. A batch stalled beyond 200 ticks is rejected. Initial placement also allows up to 200 ticks for the destination to become available. Keep queue limits large enough to hold an entire incoming vanilla batch. Reload rejects global viewer, tracking and mask limits below current usage.
 
 Light reconstruction has a fixed shared **128 MiB** job/cache cap, with at most **16 active jobs** and **128 ready light entries** per viewer. Its fixed-capacity queues, cooperative work slices, generation keys and 15-block halo bound memory and prevent stale publication. These allocations are separate from `maxMaskBytes`. Capacity exhaustion queues delivery or disconnects when safe movement cannot be maintained; it never grants visibility.
 
 The runtime also caps announced entity IDs at **16384 per viewer**. This fixed limit is not a configuration field. Saturation fails closed.
+
+In `/blindstone report`, `timings.TICK_WORK` includes lifetime sample count, total and maximum in nanoseconds. After the first completed tick, `recentSamples` and `recentP95Nanos` summarize the latest 100 completed ticks or the available portion of that window. The percentile uses nearest rank. The report contains no individual samples. This tracks time charged to the runtime budget. It excludes work outside the measured paths, including some world mutation callbacks. Server tick queries include all server activity.
 
 The **5 ms guard is not a hard deadline inside capture or one evaluator step**. Work checks between stages and before reveal packets stop subsequent work, but an individual bounded operation can overshoot before returning. Aggregate timings and counters describe instrumented work; they do not prove whole-server tick cost, reveal latency, total memory, or throughput. Client gameplay and representative SMP benchmarks remain required.
 
@@ -102,7 +137,7 @@ Commands require vanilla gamemaster command permission. Operator status grants n
 | --- | --- |
 | `/blindstone status` | Activation/admission state, versions, effective dimension/bounds, viewers, tracked chunks, backlog, and aggregate failure count. |
 | `/blindstone verify` | Separates hook loading, observed packets, rewritten/dropped packets, enforcement, automated-test evidence, and live-test evidence by path. Unobserved or untested paths remain labeled accordingly. |
-| `/blindstone inspect <player>` | Restricted viewer summary: tracked chunks, queued plans, visibility-job progress, announced entity count, and bypass state. |
+| `/blindstone inspect <player>` | Restricted viewer summary: tracked chunks, queued and deferred work, reserved mask bytes, visibility-job progress, announced entity count, and bypass state. |
 | `/blindstone reload` | Validates the entire file first; publishes only after runtime reconciliation accepts it. Changing vertical protection bounds requires no active viewers; compatible changes invalidate and refresh existing work. |
 | `/blindstone report` | Atomically writes local sanitized diagnostics to `config/blindstone-reports/latest.json`. |
 

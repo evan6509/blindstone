@@ -1,0 +1,36 @@
+import org.gradle.api.file.RegularFile
+import org.gradle.jvm.toolchain.JavaInstallationMetadata
+import org.gradle.jvm.toolchain.JavaLanguageVersion
+import org.gradle.jvm.toolchain.JavaLauncher
+
+// A launcher endpoint receives the actual child cwd after Loom/JavaExec prepare
+// their process. Only this endpoint may hand off to a guarded JVM.
+class BlindstoneConfigAttestationLauncher implements JavaLauncher {
+    private final JavaLauncher delegate
+    private final RegularFile boundary
+
+    BlindstoneConfigAttestationLauncher(JavaLauncher delegate, RegularFile boundary) {
+        this.delegate = delegate
+        this.boundary = boundary
+    }
+
+    JavaInstallationMetadata getMetadata() { return delegate.getMetadata() }
+    RegularFile getExecutablePath() { return boundary }
+}
+
+def pinnedLauncher = javaToolchains.launcherFor {
+    languageVersion = JavaLanguageVersion.of(25)
+}
+def boundaryFile = layout.projectDirectory.file('scripts/gametest_java_boundary.py')
+tasks.withType(JavaExec).configureEach {
+    if (!(path in [':runGametest', ':prepareAdmission'])) return
+    environment 'BLINDSTONE_TEST_JAVA', pinnedLauncher.get().executablePath.asFile.absolutePath
+    environment 'BLINDSTONE_TEST_TASK', path
+    javaLauncher.set(pinnedLauncher.map { launcher ->
+        new BlindstoneConfigAttestationLauncher(launcher, boundaryFile)
+    })
+    javaLauncher.disallowChanges()
+    if (path != ':runGametest') return
+    useXvfb.set(false)
+    useXvfb.disallowChanges()
+}

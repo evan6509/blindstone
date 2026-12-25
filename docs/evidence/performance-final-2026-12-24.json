@@ -1,0 +1,1018 @@
+{
+  "date": "2026-12-24",
+  "sha256": "8aabf7ad7af4b633443f5f6547aec67851c0e560b6dde0b0a811e5967f3fd684",
+  "minecraft": "26.3",
+  "java": "25",
+  "viewers": 8,
+  "view_distance": 6,
+  "seed": 984211,
+  "normal_login": {
+    "artifact_sha256": "8aabf7ad7af4b633443f5f6547aec67851c0e560b6dde0b0a811e5967f3fd684",
+    "status": "PASS",
+    "server_exit": 0,
+    "movement_corrections": 0,
+    "observation_ticks": 420,
+    "chunks": [
+      166,
+      98,
+      17
+    ],
+    "received_bytes": 209028,
+    "first_chunk_ms": [
+      1223.91,
+      262.94,
+      258.48
+    ]
+  },
+  "development_denial": {
+    "artifact_sha256": "8aabf7ad7af4b633443f5f6547aec67851c0e560b6dde0b0a811e5967f3fd684",
+    "status": "PASS",
+    "server_exit": 0,
+    "movement_corrections": 0,
+    "chunks": [
+      0
+    ],
+    "received_bytes": 78
+  },
+  "flat_control": {
+    "artifact_sha256": null,
+    "status": "PASS",
+    "server_exit": 0,
+    "movement_corrections": 0,
+    "chunks": [
+      430,
+      430,
+      430,
+      430,
+      430,
+      430,
+      430,
+      430
+    ],
+    "received_bytes": 1001040,
+    "first_chunk_ms": [
+      1303.41,
+      1308.8,
+      1292.55,
+      1297.99,
+      1304.37,
+      1295.25,
+      1299.38,
+      1302.31
+    ],
+    "return_to_room_ms": [
+      144.73,
+      140.42,
+      141.86,
+      138.69,
+      136.26,
+      135.05,
+      146.35,
+      125.08
+    ],
+    "distant_updates": [
+      20,
+      20,
+      20,
+      20,
+      20,
+      20,
+      20,
+      20
+    ],
+    "server_tick_ms": {
+      "join": {
+        "p50": 4.0,
+        "p95": 11.1,
+        "p99": 22.6
+      },
+      "idle": {
+        "p50": 5.2,
+        "p95": 7.6,
+        "p99": 16.4
+      },
+      "edits": {
+        "p50": 5.4,
+        "p95": 12.5,
+        "p99": 18.3
+      },
+      "travel": {
+        "p50": 5.6,
+        "p95": 23.6,
+        "p99": 343.8
+      },
+      "settled": {
+        "p50": 4.2,
+        "p95": 6.1,
+        "p99": 16.3
+      }
+    }
+  },
+  "flat_protected": {
+    "artifact_sha256": "8aabf7ad7af4b633443f5f6547aec67851c0e560b6dde0b0a811e5967f3fd684",
+    "status": "PASS",
+    "server_exit": 0,
+    "movement_corrections": 0,
+    "chunks": [
+      435,
+      445,
+      437,
+      439,
+      441,
+      440,
+      436,
+      441
+    ],
+    "received_bytes": 1138573,
+    "first_chunk_ms": [
+      1559.05,
+      1609.16,
+      1549.91,
+      1606.61,
+      1550.35,
+      1610.65,
+      1551.37,
+      1499.41
+    ],
+    "return_to_room_ms": [
+      471.69,
+      573.67,
+      722.33,
+      474.17,
+      673.84,
+      570.56,
+      725.5,
+      625.6
+    ],
+    "distant_updates": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "server_tick_ms": {
+      "join": {
+        "p50": 10.7,
+        "p95": 21.2,
+        "p99": 91.8
+      },
+      "idle": {
+        "p50": 2.1,
+        "p95": 8.3,
+        "p99": 27.9
+      },
+      "edits": {
+        "p50": 5.5,
+        "p95": 13.8,
+        "p99": 28.2
+      },
+      "travel": {
+        "p50": 5.5,
+        "p95": 20.1,
+        "p99": 184.6
+      },
+      "settled": {
+        "p50": 4.8,
+        "p95": 6.6,
+        "p99": 8.7
+      }
+    },
+    "backlog": {
+      "join": 12,
+      "idle": 0,
+      "edits": 0,
+      "travel": 3,
+      "settled": 0
+    },
+    "charged_p95_ns": {
+      "join": 5125549,
+      "idle": 88374,
+      "edits": 419829,
+      "travel": 512807,
+      "settled": 182159
+    }
+  },
+  "natural_control": {
+    "artifact_sha256": null,
+    "status": "PASS",
+    "server_exit": 0,
+    "movement_corrections": 0,
+    "chunks": [
+      433,
+      428,
+      431,
+      432,
+      431,
+      433,
+      432,
+      428
+    ],
+    "received_bytes": 18181417,
+    "first_chunk_ms": [
+      1330.71,
+      1347.82,
+      1417.51,
+      1381.94,
+      1380.74,
+      1491.48,
+      1378.27,
+      1377.33
+    ],
+    "return_to_room_ms": [
+      92.43,
+      316.41,
+      162.44,
+      192.04,
+      129.0,
+      127.22,
+      108.32,
+      246.61
+    ],
+    "distant_updates": [
+      20,
+      20,
+      20,
+      20,
+      20,
+      20,
+      20,
+      20
+    ],
+    "server_tick_ms": {
+      "join": {
+        "p50": 9.5,
+        "p95": 47.5,
+        "p99": 83.0
+      },
+      "idle": {
+        "p50": 5.9,
+        "p95": 9.9,
+        "p99": 16.2
+      },
+      "edits": {
+        "p50": 6.0,
+        "p95": 14.3,
+        "p99": 23.4
+      },
+      "travel": {
+        "p50": 6.3,
+        "p95": 49.6,
+        "p99": 954.2
+      },
+      "settled": {
+        "p50": 12.0,
+        "p95": 21.9,
+        "p99": 28.7
+      }
+    }
+  },
+  "natural_protected": {
+    "artifact_sha256": "8aabf7ad7af4b633443f5f6547aec67851c0e560b6dde0b0a811e5967f3fd684",
+    "status": "PASS",
+    "server_exit": 0,
+    "movement_corrections": 0,
+    "chunks": [
+      483,
+      438,
+      495,
+      451,
+      483,
+      436,
+      491,
+      452
+    ],
+    "received_bytes": 3446336,
+    "first_chunk_ms": [
+      2114.76,
+      2118.3,
+      2087.54,
+      2165.47,
+      2157.51,
+      2114.54,
+      2213.12,
+      2169.85
+    ],
+    "return_to_room_ms": [
+      906.2,
+      999.88,
+      715.54,
+      710.59,
+      1050.0,
+      1206.91,
+      705.58,
+      701.0
+    ],
+    "distant_updates": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "server_tick_ms": {
+      "join": {
+        "p50": 15.9,
+        "p95": 53.7,
+        "p99": 69.2
+      },
+      "idle": {
+        "p50": 6.6,
+        "p95": 10.8,
+        "p99": 39.6
+      },
+      "edits": {
+        "p50": 6.3,
+        "p95": 12.9,
+        "p99": 28.1
+      },
+      "travel": {
+        "p50": 6.5,
+        "p95": 62.3,
+        "p99": 978.3
+      },
+      "settled": {
+        "p50": 6.7,
+        "p95": 11.0,
+        "p99": 19.8
+      }
+    },
+    "backlog": {
+      "join": 32,
+      "idle": 0,
+      "edits": 0,
+      "travel": 0,
+      "settled": 0
+    },
+    "charged_p95_ns": {
+      "join": 7041071,
+      "idle": 292706,
+      "edits": 342701,
+      "travel": 915634,
+      "settled": 420973
+    }
+  },
+  "mining_control": {
+    "artifact_sha256": null,
+    "status": "PASS",
+    "server_exit": 0,
+    "movement_corrections": 0,
+    "chunks": [
+      213,
+      213,
+      213,
+      213,
+      213,
+      213,
+      213,
+      213
+    ],
+    "received_bytes": 737016,
+    "first_chunk_ms": [
+      1300.66,
+      1327.01,
+      1321.56,
+      1307.91,
+      1313.23,
+      1308.09,
+      1299.38,
+      1320.94
+    ],
+    "observer_deltas": 168,
+    "ack_ms": {
+      "p50": 48.962,
+      "p95": 81.326,
+      "p99": 83.356,
+      "p100": 83.52
+    },
+    "open_ms": {
+      "p50": 48.041,
+      "p95": 80.273,
+      "p99": 82.738,
+      "p100": 83.294
+    },
+    "actions": 168,
+    "server_tick_ms": {
+      "round_1": {
+        "p50": 4.7,
+        "p95": 14.6,
+        "p99": 25.8
+      },
+      "round_2": {
+        "p50": 4.3,
+        "p95": 15.0,
+        "p99": 32.6
+      }
+    },
+    "first_reveal_packet": {
+      "None": 168
+    }
+  },
+  "mining_protected": {
+    "artifact_sha256": "8aabf7ad7af4b633443f5f6547aec67851c0e560b6dde0b0a811e5967f3fd684",
+    "status": "PASS",
+    "server_exit": 0,
+    "movement_corrections": 0,
+    "chunks": [
+      213,
+      454,
+      463,
+      463,
+      454,
+      481,
+      422,
+      435
+    ],
+    "received_bytes": 1087321,
+    "first_chunk_ms": [
+      1674.68,
+      1607.02,
+      1713.96,
+      1710.72,
+      1656.35,
+      1710.5,
+      1655.64,
+      1655.96
+    ],
+    "observer_deltas": 0,
+    "ack_ms": {
+      "p50": 55.565,
+      "p95": 91.177,
+      "p99": 97.547,
+      "p100": 98.151
+    },
+    "open_ms": {
+      "p50": 54.283,
+      "p95": 88.352,
+      "p99": 97.404,
+      "p100": 98.003
+    },
+    "reveal_ms": {
+      "p50": 54.342,
+      "p95": 89.07,
+      "p99": 105.124,
+      "p100": 105.745
+    },
+    "actions": 168,
+    "server_tick_ms": {
+      "round_1": {
+        "p50": 9.5,
+        "p95": 21.8,
+        "p99": 23.7
+      },
+      "round_2": {
+        "p50": 7.6,
+        "p95": 19.4,
+        "p99": 33.2
+      }
+    },
+    "backlog": {
+      "round_1": 0,
+      "round_2": 0
+    },
+    "charged_p95_ns": {
+      "round_1": 5086997,
+      "round_2": 5012931
+    },
+    "first_reveal_packet": {
+      "block_update": 168
+    }
+  },
+  "saved_worlds": [
+    {
+      "scenario": "flat travel",
+      "compared": 578,
+      "differences": 0
+    },
+    {
+      "scenario": "flat mining",
+      "compared": 289,
+      "differences": 0
+    }
+  ],
+  "saved_natural_worlds": {
+    "compared": 867,
+    "control_vs_control_differences": 576,
+    "control_vs_protected_differences": [
+      578,
+      548,
+      591,
+      553
+    ],
+    "protected_vs_protected_differences": 557
+  },
+  "consecutive_quiet_suites": [
+    {
+      "run": 1,
+      "passed": true,
+      "tests": 180,
+      "events": {
+        "warm initial": {
+          "active_samples": 27,
+          "active_p95_ns": 5072572,
+          "max_ns": 5384987
+        },
+        "warm single-edit": {
+          "active_samples": 1,
+          "active_p95_ns": 421883,
+          "max_ns": 421883
+        },
+        "warm ore-exposure": {
+          "active_samples": 100,
+          "active_p95_ns": 3816386,
+          "max_ns": 4204400
+        },
+        "warm four-cell-burst": {
+          "active_samples": 5,
+          "active_p95_ns": 3681804,
+          "max_ns": 3681804
+        },
+        "warm roof": {
+          "active_samples": 61,
+          "active_p95_ns": 5218796,
+          "max_ns": 5427489
+        },
+        "warm shaft": {
+          "active_samples": 22,
+          "active_p95_ns": 5436583,
+          "max_ns": 8279079
+        },
+        "warm movement": {
+          "active_samples": 20,
+          "active_p95_ns": 4536602,
+          "max_ns": 4846850
+        },
+        "warm resend": {
+          "active_samples": 1,
+          "active_p95_ns": 467632,
+          "max_ns": 467632
+        },
+        "warm stream": {
+          "active_samples": 26,
+          "active_p95_ns": 4524943,
+          "max_ns": 5368561
+        },
+        "cold initial": {
+          "active_samples": 27,
+          "active_p95_ns": 4713115,
+          "max_ns": 5086342
+        },
+        "cold single-edit": {
+          "active_samples": 1,
+          "active_p95_ns": 443712,
+          "max_ns": 443712
+        },
+        "cold ore-exposure": {
+          "active_samples": 100,
+          "active_p95_ns": 3722800,
+          "max_ns": 4068927
+        },
+        "cold four-cell-burst": {
+          "active_samples": 5,
+          "active_p95_ns": 3489201,
+          "max_ns": 3489201
+        },
+        "cold roof": {
+          "active_samples": 60,
+          "active_p95_ns": 5146698,
+          "max_ns": 13094159
+        },
+        "cold shaft": {
+          "active_samples": 19,
+          "active_p95_ns": 5339927,
+          "max_ns": 5339927
+        },
+        "cold movement": {
+          "active_samples": 20,
+          "active_p95_ns": 4620979,
+          "max_ns": 4709640
+        },
+        "cold resend": {
+          "active_samples": 1,
+          "active_p95_ns": 483935,
+          "max_ns": 483935
+        },
+        "cold stream": {
+          "active_samples": 26,
+          "active_p95_ns": 4836362,
+          "max_ns": 12161629
+        }
+      }
+    },
+    {
+      "run": 2,
+      "passed": true,
+      "tests": 180,
+      "events": {
+        "warm initial": {
+          "active_samples": 25,
+          "active_p95_ns": 4635090,
+          "max_ns": 4890547
+        },
+        "warm single-edit": {
+          "active_samples": 1,
+          "active_p95_ns": 424377,
+          "max_ns": 424377
+        },
+        "warm ore-exposure": {
+          "active_samples": 100,
+          "active_p95_ns": 3774130,
+          "max_ns": 4021060
+        },
+        "warm four-cell-burst": {
+          "active_samples": 5,
+          "active_p95_ns": 3711404,
+          "max_ns": 3711404
+        },
+        "warm roof": {
+          "active_samples": 61,
+          "active_p95_ns": 5078661,
+          "max_ns": 17568932
+        },
+        "warm shaft": {
+          "active_samples": 18,
+          "active_p95_ns": 5254252,
+          "max_ns": 5254252
+        },
+        "warm movement": {
+          "active_samples": 20,
+          "active_p95_ns": 4534501,
+          "max_ns": 4659092
+        },
+        "warm resend": {
+          "active_samples": 1,
+          "active_p95_ns": 442213,
+          "max_ns": 442213
+        },
+        "warm stream": {
+          "active_samples": 24,
+          "active_p95_ns": 4521430,
+          "max_ns": 4757644
+        },
+        "cold initial": {
+          "active_samples": 28,
+          "active_p95_ns": 5061524,
+          "max_ns": 5171033
+        },
+        "cold single-edit": {
+          "active_samples": 1,
+          "active_p95_ns": 687829,
+          "max_ns": 687829
+        },
+        "cold ore-exposure": {
+          "active_samples": 101,
+          "active_p95_ns": 3914987,
+          "max_ns": 4616524
+        },
+        "cold four-cell-burst": {
+          "active_samples": 5,
+          "active_p95_ns": 3765694,
+          "max_ns": 3765694
+        },
+        "cold roof": {
+          "active_samples": 61,
+          "active_p95_ns": 4980001,
+          "max_ns": 6381286
+        },
+        "cold shaft": {
+          "active_samples": 18,
+          "active_p95_ns": 5155070,
+          "max_ns": 5155070
+        },
+        "cold movement": {
+          "active_samples": 20,
+          "active_p95_ns": 4544618,
+          "max_ns": 4775709
+        },
+        "cold resend": {
+          "active_samples": 1,
+          "active_p95_ns": 468605,
+          "max_ns": 468605
+        },
+        "cold stream": {
+          "active_samples": 25,
+          "active_p95_ns": 4532765,
+          "max_ns": 4824600
+        }
+      }
+    },
+    {
+      "run": 3,
+      "passed": true,
+      "tests": 180,
+      "events": {
+        "warm initial": {
+          "active_samples": 27,
+          "active_p95_ns": 4616763,
+          "max_ns": 4924271
+        },
+        "warm single-edit": {
+          "active_samples": 1,
+          "active_p95_ns": 435229,
+          "max_ns": 435229
+        },
+        "warm ore-exposure": {
+          "active_samples": 101,
+          "active_p95_ns": 3856520,
+          "max_ns": 13329253
+        },
+        "warm four-cell-burst": {
+          "active_samples": 5,
+          "active_p95_ns": 3755239,
+          "max_ns": 3755239
+        },
+        "warm roof": {
+          "active_samples": 61,
+          "active_p95_ns": 5241540,
+          "max_ns": 5525834
+        },
+        "warm shaft": {
+          "active_samples": 22,
+          "active_p95_ns": 4644229,
+          "max_ns": 4746824
+        },
+        "warm movement": {
+          "active_samples": 22,
+          "active_p95_ns": 4570277,
+          "max_ns": 4957857
+        },
+        "warm resend": {
+          "active_samples": 1,
+          "active_p95_ns": 537984,
+          "max_ns": 537984
+        },
+        "warm stream": {
+          "active_samples": 29,
+          "active_p95_ns": 4551346,
+          "max_ns": 5108046
+        },
+        "cold initial": {
+          "active_samples": 27,
+          "active_p95_ns": 5433190,
+          "max_ns": 35427167
+        },
+        "cold single-edit": {
+          "active_samples": 1,
+          "active_p95_ns": 480142,
+          "max_ns": 480142
+        },
+        "cold ore-exposure": {
+          "active_samples": 100,
+          "active_p95_ns": 3870846,
+          "max_ns": 4086863
+        },
+        "cold four-cell-burst": {
+          "active_samples": 5,
+          "active_p95_ns": 3700332,
+          "max_ns": 3700332
+        },
+        "cold roof": {
+          "active_samples": 60,
+          "active_p95_ns": 5362479,
+          "max_ns": 8877988
+        },
+        "cold shaft": {
+          "active_samples": 18,
+          "active_p95_ns": 5264749,
+          "max_ns": 5264749
+        },
+        "cold movement": {
+          "active_samples": 19,
+          "active_p95_ns": 5127278,
+          "max_ns": 5127278
+        },
+        "cold resend": {
+          "active_samples": 1,
+          "active_p95_ns": 482851,
+          "max_ns": 482851
+        },
+        "cold stream": {
+          "active_samples": 26,
+          "active_p95_ns": 4541329,
+          "max_ns": 4551524
+        }
+      }
+    },
+    {
+      "run": 4,
+      "passed": true,
+      "tests": 180,
+      "events": {
+        "warm initial": {
+          "active_samples": 27,
+          "active_p95_ns": 4834950,
+          "max_ns": 5157686
+        },
+        "warm single-edit": {
+          "active_samples": 1,
+          "active_p95_ns": 440761,
+          "max_ns": 440761
+        },
+        "warm ore-exposure": {
+          "active_samples": 101,
+          "active_p95_ns": 3963267,
+          "max_ns": 19317124
+        },
+        "warm four-cell-burst": {
+          "active_samples": 5,
+          "active_p95_ns": 3821277,
+          "max_ns": 3821277
+        },
+        "warm roof": {
+          "active_samples": 61,
+          "active_p95_ns": 5209314,
+          "max_ns": 21851653
+        },
+        "warm shaft": {
+          "active_samples": 20,
+          "active_p95_ns": 5215198,
+          "max_ns": 5416423
+        },
+        "warm movement": {
+          "active_samples": 20,
+          "active_p95_ns": 4536478,
+          "max_ns": 5115535
+        },
+        "warm resend": {
+          "active_samples": 1,
+          "active_p95_ns": 411412,
+          "max_ns": 411412
+        },
+        "warm stream": {
+          "active_samples": 25,
+          "active_p95_ns": 4523549,
+          "max_ns": 4928377
+        },
+        "cold initial": {
+          "active_samples": 31,
+          "active_p95_ns": 4717691,
+          "max_ns": 4850363
+        },
+        "cold single-edit": {
+          "active_samples": 1,
+          "active_p95_ns": 553832,
+          "max_ns": 553832
+        },
+        "cold ore-exposure": {
+          "active_samples": 102,
+          "active_p95_ns": 3871795,
+          "max_ns": 13452134
+        },
+        "cold four-cell-burst": {
+          "active_samples": 5,
+          "active_p95_ns": 3824019,
+          "max_ns": 3824019
+        },
+        "cold roof": {
+          "active_samples": 60,
+          "active_p95_ns": 5338261,
+          "max_ns": 11222308
+        },
+        "cold shaft": {
+          "active_samples": 20,
+          "active_p95_ns": 5065069,
+          "max_ns": 5408522
+        },
+        "cold movement": {
+          "active_samples": 21,
+          "active_p95_ns": 4621076,
+          "max_ns": 5134158
+        },
+        "cold resend": {
+          "active_samples": 1,
+          "active_p95_ns": 547881,
+          "max_ns": 547881
+        },
+        "cold stream": {
+          "active_samples": 28,
+          "active_p95_ns": 5003044,
+          "max_ns": 9051983
+        }
+      }
+    },
+    {
+      "run": 5,
+      "passed": false,
+      "tests": 180,
+      "events": {
+        "warm initial": {
+          "active_samples": 26,
+          "active_p95_ns": 5090902,
+          "max_ns": 5277837
+        },
+        "warm single-edit": {
+          "active_samples": 1,
+          "active_p95_ns": 438632,
+          "max_ns": 438632
+        },
+        "warm ore-exposure": {
+          "active_samples": 100,
+          "active_p95_ns": 3847538,
+          "max_ns": 4267739
+        },
+        "warm four-cell-burst": {
+          "active_samples": 5,
+          "active_p95_ns": 3695026,
+          "max_ns": 3695026
+        },
+        "warm roof": {
+          "active_samples": 60,
+          "active_p95_ns": 5210648,
+          "max_ns": 5218111
+        },
+        "warm shaft": {
+          "active_samples": 20,
+          "active_p95_ns": 5038874,
+          "max_ns": 5322215
+        },
+        "warm movement": {
+          "active_samples": 20,
+          "active_p95_ns": 4554989,
+          "max_ns": 4832722
+        },
+        "warm resend": {
+          "active_samples": 1,
+          "active_p95_ns": 391307,
+          "max_ns": 391307
+        },
+        "warm stream": {
+          "active_samples": 25,
+          "active_p95_ns": 4519034,
+          "max_ns": 5154661
+        },
+        "cold initial": {
+          "active_samples": 27,
+          "active_p95_ns": 4800890,
+          "max_ns": 5273703
+        },
+        "cold single-edit": {
+          "active_samples": 1,
+          "active_p95_ns": 462620,
+          "max_ns": 462620
+        },
+        "cold ore-exposure": {
+          "active_samples": 101,
+          "active_p95_ns": 3919858,
+          "max_ns": 8061312
+        },
+        "cold four-cell-burst": {
+          "active_samples": 5,
+          "active_p95_ns": 10026446,
+          "max_ns": 10026446
+        },
+        "cold roof": {
+          "active_samples": 61,
+          "active_p95_ns": 5292630,
+          "max_ns": 9221430
+        },
+        "cold shaft": {
+          "active_samples": 21,
+          "active_p95_ns": 5145071,
+          "max_ns": 5250697
+        },
+        "cold movement": {
+          "active_samples": 20,
+          "active_p95_ns": 4633148,
+          "max_ns": 5108723
+        },
+        "cold resend": {
+          "active_samples": 1,
+          "active_p95_ns": 430326,
+          "max_ns": 430326
+        },
+        "cold stream": {
+          "active_samples": 26,
+          "active_p95_ns": 4523263,
+          "max_ns": 4785928
+        }
+      }
+    }
+  ],
+  "failed_gate": {
+    "run": 5,
+    "event": "cold four-cell-burst",
+    "limit_ns": 10000000,
+    "active_p95_ns": 10026446,
+    "active_samples": 5,
+    "active_frames_ns": [
+      10026446,
+      3476914,
+      3413790,
+      2289764,
+      2269470
+    ],
+    "slow_frame": {
+      "frame_id": 2301,
+      "gc_collections": 1,
+      "gc_time_ms": 8,
+      "start_epoch_ns": 1798173926962777782,
+      "thread_cpu_ns": 2191539
+    }
+  }
+}

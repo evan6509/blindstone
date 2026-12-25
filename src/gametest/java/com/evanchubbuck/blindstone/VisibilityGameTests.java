@@ -242,15 +242,29 @@ public final class VisibilityGameTests {
     }
 
     @GameTest
-    public void aSingleWorkUnitCanResumeWithinCameraAndShapeTests(GameTestHelper helper) {
+    public void aSingleWorkUnitCanResumeWithinCameraAndShapeTests(GameTestHelper helper) throws ReflectiveOperationException {
         var job = VisibilityEvaluator.createJob(snapshot(wall(Blocks.STONE.defaultBlockState())), viewpoint(true), POLICY, 2);
         Map<Long, Map<Integer, SectionVisibility>> delivered = new HashMap<>();
+        // Observe yielded cursors outside acceptance timing. A job must reuse its own
+        // cursor across camera and candidate rays without sharing it with another job.
+        var rayField=job.getClass().getDeclaredField("ray");rayField.setAccessible(true);
+        var cursors=java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<Object,Boolean>());
+        var other=VisibilityEvaluator.createJob(snapshot(wall(Blocks.STONE.defaultBlockState())), viewpoint(true), POLICY, 2);
+        other.step(1,1);
+        Object otherCursor=rayField.get(other);
+        check(helper,otherCursor!=null,"Isolation comparison requires a yielded cursor in the other job");
         int steps = 0;
         while (!job.done() && steps++ < 10_000) {
             var result = job.step(1, 1);
+            Object cursor=rayField.get(job);
+            if(cursor!=null) {
+                cursors.add(cursor);
+                check(helper,cursor!=otherCursor,"Separate viewer jobs must never share mutable ray progress");
+            }
             check(helper, result.rayWork() <= 1, "A resumed voxel or shape-box test cannot borrow future work budget");
             merge(delivered, result.chunks());
         }
+        check(helper,cursors.size()==1,"One job must reuse one private ray cursor across all yielded rays, observed "+cursors.size());
         check(helper, job.done() && steps > 100, "Even camera rays and opaque box intersections must progress with one work unit");
         check(helper, revealed(delivered, new BlockPos(1, 1, 0)), "Tiny work slices must eventually publish justified cave air");
         helper.succeed();
@@ -307,7 +321,7 @@ public final class VisibilityGameTests {
             check(helper, jobField.get(session) == null, "An accepted teleport/respawn reset cannot reuse a job from the prior origin");
         } finally {
             runtime.remove(player);
-            player.discard();
+            TestPlayers.discard(player);
         }
         helper.succeed();
     }
@@ -404,6 +418,33 @@ public final class VisibilityGameTests {
     }
 
     @GameTest
+    public void immediateOreSightRejectsOcclusionExhaustionAndUnloadedChunks(GameTestHelper helper) {
+        var eyes = viewpoint(false).eyes();
+        var target = new BlockPos(4, 1, 0);
+        var blocked = VisibilityEvaluator.blockSight(snapshot(wall(Blocks.STONE.defaultBlockState())), eyes, target, 512);
+        check(helper, blocked.complete() && !blocked.clear(), "No eye sample may reveal through an intact wall");
+        var clear = snapshot(Map.of(target, Blocks.DIAMOND_ORE.defaultBlockState()));
+        var limited = VisibilityEvaluator.blockSight(clear, eyes, target, 1);
+        check(helper, !limited.complete() && !limited.clear() && limited.rayWork() == 1, "All face samples share a budget");
+        check(helper, VisibilityEvaluator.blockSight(clear, eyes, target, 512).clear(), "A visible ore can be opaque");
+
+        var level = helper.getLevel();
+        var source = level.getChunkSource();
+        var chunk = level.getChunkAt(helper.absolutePos(BlockPos.ZERO)).getPos();
+        int cx = chunk.x();
+        while (cx - chunk.x() < 64 && source.getChunkNow(cx + 1, chunk.z()) != null) cx++;
+        check(helper, source.getChunkNow(cx + 1, chunk.z()) == null, "Fixture needs a missing neighbor");
+        var edge = new BlockPos(cx * 16 + 14, 200, chunk.z() * 16 + 8);
+        var missing = edge.east(2);
+        var box = VisibilityEvaluator.captureSight(level, Vec3.atCenterOf(edge), Vec3.atCenterOf(missing), 64);
+        check(helper, box.unavailableBlocks() == 18 && source.getChunkNow(cx + 1, chunk.z()) == null,
+                "Exactly two columns of the 5 by 3 by 3 snapshot are missing and must stay unloaded");
+        var result = VisibilityEvaluator.blockSight(box, Vec3.atCenterOf(edge), missing, 512);
+        check(helper, !result.clear() && !result.complete(), "Missing ore cells cannot be inferred");
+        helper.succeed();
+    }
+
+    @GameTest
     public void unloadedCellsAreOpaqueAndNeverTreatedAsAir(GameTestHelper helper) {
         var source = source(new HashMap<>());
         var geometry = GeometrySnapshot.capture(source, new BlockPos(-10, -10, -10), new BlockPos(10, 10, 10), pos -> pos.getX() < 2);
@@ -475,6 +516,51 @@ public final class VisibilityGameTests {
         result = VisibilityEvaluator.evaluate(snapshot(world), tooFar, POLICY, 1, 1, 1);
         check(helper, !result.safetyComplete(), "Travel beyond the fixed movement segment must require runtime intervention");
         check(helper, !revealed(result, new BlockPos(-1, 1, 0)), "Long travel never silently increases the safety envelope");
+        helper.succeed();
+    }
+
+    /** Runtime keeps queued sight across an edit only because of this property. */
+    @GameTest
+    public void editsNoRayCanReachNeverChangeSight(GameTestHelper helper) {
+        var random = new java.util.Random(26_3);
+        var blocks = java.util.List.of(Blocks.AIR.defaultBlockState(), Blocks.GLASS.defaultBlockState(), Blocks.WATER.defaultBlockState(),
+                Blocks.LAVA.defaultBlockState(), Blocks.OAK_SLAB.defaultBlockState(), Blocks.CHEST.defaultBlockState(),
+                Blocks.SHULKER_BOX.defaultBlockState(), Blocks.MOVING_PISTON.defaultBlockState(), Blocks.POWDER_SNOW.defaultBlockState());
+        int ignored = 0, relevant = 0, changed = 0;
+        for (int round = 0; round < 12; round++) {
+            // Rock with tunnels and a few partial or animated blocks around the standing viewer.
+            var world = new HashMap<BlockPos, BlockState>();
+            for (int y = -10; y <= 10; y++) for (int z = -10; z <= 10; z++) for (int x = -10; x <= 10; x++)
+                world.put(new BlockPos(x, y, z), Blocks.STONE.defaultBlockState());
+            for (int n = 0; n < 10; n++) {
+                var at = n < 5 ? new BlockPos(0, 1, 0) : new BlockPos(random.nextInt(17) - 8, random.nextInt(17) - 8, random.nextInt(17) - 8);
+                for (int step = 0; step < 14; step++) {
+                    world.put(at, step % 5 == 4 ? blocks.get(random.nextInt(blocks.size())) : Blocks.AIR.defaultBlockState());
+                    at = at.relative(Direction.getRandom(net.minecraft.util.RandomSource.create(random.nextLong())));
+                    if (at.distManhattan(BlockPos.ZERO) > 16) break;
+                }
+            }
+            world.put(new BlockPos(0, 0, 0), Blocks.AIR.defaultBlockState());
+            world.put(new BlockPos(0, 1, 0), Blocks.AIR.defaultBlockState());
+            var job = VisibilityEvaluator.createJob(snapshot(world), viewpoint(true), POLICY, 8);
+            var before = job.step(32768, 1_000_000);
+            check(helper, job.done(), "Fixture sight must finish in one step");
+            for (int n = 0; n < 24; n++) {
+                int spread = n % 2 == 0 ? 10 : 3;
+                var pos = new BlockPos(random.nextInt(2 * spread + 1) - spread, random.nextInt(2 * spread + 1) - spread, random.nextInt(2 * spread + 1) - spread);
+                var old = world.get(pos);
+                var state = old.is(Blocks.STONE) ? blocks.get(random.nextInt(blocks.size())) : Blocks.STONE.defaultBlockState();
+                world.put(pos, state);
+                var after = VisibilityEvaluator.createJob(snapshot(world), viewpoint(true), POLICY, 8).step(32768, 1_000_000);
+                world.put(pos, old);
+                boolean same = after.chunks().equals(before.chunks());
+                if (!job.reach().influencedBy(pos)) {
+                    ignored++;
+                    check(helper, same, "An edit outside every ray must leave sight unchanged: " + pos + " " + old + " -> " + state);
+                } else { relevant++; if (!same) changed++; }
+            }
+        }
+        check(helper, ignored >= 40 && changed >= 10, "Fixture must exercise both kinds of edit: " + ignored + ", " + relevant + ", " + changed);
         helper.succeed();
     }
 

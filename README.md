@@ -1,10 +1,8 @@
 # Blindstone
 
-The development implementation combines native configurable ore filtering for the Overworld/Nether with Overworld mountain/base concealment. Latest cold/warm synthetic performance evidence is in [COLD_CACHE_PERFORMANCE.md](docs/COLD_CACHE_PERFORMANCE.md); the earlier [acceptance repair report](docs/ACCEPTANCE_REPAIR.md) preserves the first benchmark phase. This work is confined to `codex/development`; it has not been merged, released, or deployed.
+Blindstone is a server-side Fabric **private alpha** that conceals undiscovered Overworld blocks, air pockets, light sources, block entities and non-player entities separately for each viewer. It also hides configured ore targets in the Overworld and Nether. Ordinary clients can join without installing Blindstone. The server keeps its real world; concealed underground data is replaced only in outgoing views.
 
-A server-side Fabric **private alpha** that conceals undiscovered Overworld blocks, air pockets, light sources, block entities, and non-player entities separately for each viewer. Ordinary clients can join without installing Blindstone. The server keeps its real world; concealed underground data is replaced only in outgoing views.
-
-Normal startup enables filtering after required hooks and configuration validate. `-Dblindstone.development=true` is reserved for isolated automated tests and deliberately denies player admission. Ordinary offline admission and lifecycle now have a real handshake/configuration regression against the installed production JAR. Graphical gameplay, authenticated/proxy admission, adversarial-client acceptance, and representative SMP capacity remain unverified. See [test evidence](docs/TEST_REPORT.md).
+Normal startup enables filtering after required hooks and configuration validate. `-Dblindstone.development=true` is reserved for isolated automated tests and deliberately denies player admission. Ordinary offline admission and lifecycle now have a real handshake/configuration regression against the installed production JAR. Graphical gameplay, authenticated/proxy admission, adversarial-client acceptance, and representative SMP capacity remain unverified. See [local validation and remaining release checks](docs/PRIVATE_ALPHA_VALIDATION.md) and [mining, travel and tick measurements](docs/PERFORMANCE_FOLLOWUP.md).
 
 ## Install
 
@@ -19,15 +17,16 @@ Use a separate test server or a copy of your world for the alpha's gameplay acce
 
 - Defaults conceal Overworld interiors up to Y<320, using stone at Y≥0 and deepslate below zero. Below Y=64, every undiscovered cell remains concealed. Above it, a cached geological surface boundary keeps mountain exteriors real while concealing buried rooms, storage, air and ores.
 - The public boundary closes narrow shafts and bounded enclosed broad openings without flooding through connected caves. Wooden structures, vegetation, glass and water do not raise the geological boundary. Large openings and unusual terrain require further coverage; see [implementation limits](docs/IMPLEMENTATION.md).
-- Sight that reveals protected room geometry starts when accepted eyes are inside protected terrain. Exterior eyes can discover ore targets through separate ore-only sight checks. Shape-aware sight uses the accepted server position and constrained third-person offsets. Knowledge remains per block and per viewer; surface eyes cannot authorize rooms through a shaft.
+- Sight that reveals protected room geometry starts when accepted eyes are inside protected terrain. Exterior eyes can discover ore targets through separate ore-only sight checks. Shape-aware sight uses the accepted server position and constrained third-person offsets. Knowledge remains per block and per viewer; surface eyes cannot authorize rooms through a shaft. Undiscovered water below Y=64 can appear solid from the surface.
+- Opening a wall prioritizes newly visible, opaque, non-emitting ores. The server checks each viewer’s sight again before sending a block update. Other reveals use the ordinary discovery queue.
 - A small body and accepted-movement envelope reveals nearby cells immediately. This explicit safety exception can disclose cells just across a wall; it stays fixed under load.
-- Full chunk data, later block/entity updates, bundles and direct vanilla send paths are filtered. Section palettes, counts, block entities and heightmaps describe the filtered representation.
+- Full chunks, later updates, bundles and direct vanilla sends are filtered. Distant concealed block edits omit their coordinates. Near interaction range the server can send a replacement to correct client predictions. Section palettes, counts, block entities and heightmaps describe the filtered representation.
 - Filtered lighting is reconstructed incrementally and published with matching chunk views. Visible torches illuminate revealed air; concealed sources cannot supply protected light. Safe upper-world light is preserved using a documented attenuation bound.
 - Non-player tracking and packet field adapters withhold concealed entities and references. Player entities and ordinary audible activity remain available.
 - Work, queues, masks, light jobs and light caches are bounded. Unsafe or unsupported delivery disconnects the affected viewer instead of reverting to real hidden data.
-- Unchanged accepted body/vehicle paths reuse bounded safety results. Surface eyes skip room-geometry sight and skip ore sight when no ore targets are nearby; stationary completed sight jobs remain cached. Fully concealed sections use a uniform palette without scanning all 4096 blocks.
+- Unchanged accepted body/vehicle paths reuse bounded safety results. Surface eyes can discover visible targeted ores but cannot authorize interior geometry; they skip room-geometry sight, and skip ore sight when no ore targets are nearby. Stationary completed sight jobs remain cached. Fully concealed sections use a uniform palette without scanning all 4096 blocks.
 
-[Configuration and commands](docs/CONFIGURATION.md), [packet coverage](docs/PACKET_COVERAGE.md), and [implementation details](docs/IMPLEMENTATION.md) describe the current policies and limits. The [specification](docs/Blindstone-Spec.md) defines the current anti-base policy; acceptance limits remain explicit. See [measured performance](docs/PERFORMANCE.md).
+[Configuration and commands](docs/CONFIGURATION.md), [packet coverage](docs/PACKET_COVERAGE.md), and [implementation details](docs/IMPLEMENTATION.md) describe the current policies and limits. The [specification](docs/Blindstone-Spec.md) defines the current anti-base policy; acceptance limits remain explicit. See [current measurements](docs/PERFORMANCE_FOLLOWUP.md) and [historical benchmarks](docs/PERFORMANCE.md).
 
 ## Build and test
 
@@ -40,25 +39,18 @@ Use a separate test server or a copy of your world for the alpha's gameplay acce
 | Fabric Loom | 1.17.14 |
 | Gradle | 9.6.1, wrapper distribution SHA-256 verified |
 
-With a Java 25 JDK on `JAVA_HOME`/`PATH`:
+Build with a Java 25 JDK on `JAVA_HOME` and `PATH`. The guarded integration tests also need Linux x86-64, Python 3, a C compiler, `strace` with seccomp support, a private home directory and a free loopback port 25467.
 
 ```sh
-./gradlew --no-daemon --max-workers=2 clean build runGametest
-python3 -m unittest discover -s tests -v
+./gradlew --no-daemon --max-workers=2 build
+python3 -B -m unittest discover -s tests
 python3 scripts/verify_jar.py
+python3 scripts/run_isolated_tests.py --compare-jar
 ```
 
-The installable artifact is `build/libs/blindstone-0.1.0-alpha.1+mc26.3.jar`. GameTests use `build/gametest`, keep external player admission closed, and write `build/gametest-results.xml`.
+The installable JAR is `build/libs/blindstone-0.1.0-alpha.1+mc26.3.jar`. The integration runner copies the source to a temporary private directory, runs GameTests there, checks the XML and compares the installable JAR byte for byte. Evidence goes under `build/isolated/`. Add `--offline` when the Gradle dependencies are already cached. The launcher blocks `runSmoke` and other unverified JavaExec tasks.
 
-The admission harness installs only the production JAR and pinned Fabric API into a fresh `build/admission/<uuid>` world. It binds an ephemeral loopback listener, completes offline login/configuration with two independent headless clients, decodes concealed chunks, exercises lifecycle/rejoin and observes normal keepalives for 20 seconds. It stops its own server and writes `result.json` and `server.log`. It requires no client mod or development flag. The separate `--development-denial` negative control verifies the isolation flag still rejects external logins. These ordinary-server checks require separate explicit Minecraft EULA authorization. They are disabled on automatic CI pushes; only a manual workflow with `admission_eula=true` enables them. They were not rerun for this redesign.
-
-For a separate normal-mode development server, prepare `build/smoke/eula.txt` and server properties, then run:
-
-```sh
-./gradlew --no-daemon runSmoke --args nogui
-```
-
-This run uses `build/smoke` and **does not** set the development flag. Type `stop` in its console to shut down. The smoke run is separate from automated gameplay fixtures.
+The [disposable admission tests](docs/PRIVATE_ALPHA_VALIDATION.md) exercise a separately installed JAR with ordinary headless TCP clients. They require explicit Minecraft EULA acceptance for those test servers. Automatic pushes skip these checks. A manual workflow can enable them with `admission_eula=true`.
 
 To reproduce the lexical packet inventory:
 

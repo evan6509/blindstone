@@ -10,13 +10,13 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.SectionPos;
 import net.minecraft.world.level.LightLayer;
-import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.network.protocol.game.ClientboundLightUpdatePacketData;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.lighting.LightEngine;
 
 /**
@@ -53,7 +53,7 @@ public final class FilteredLight {
     public static ClientboundLightUpdatePacketData reconstruct(ChunkPos center, PacketFilter.Context context, Budget budget) {
         var level = context.level();
         if (!level.getServer().isSameThread()) throw new IllegalStateException("Light capture requires the owning server thread");
-        if (!level.dimension().equals(Level.OVERWORLD) && !level.dimension().equals(Level.NETHER)) throw new IllegalArgumentException("Filtered light currently supports the Overworld only");
+        if (!level.dimension().equals(Level.OVERWORLD) && !level.dimension().equals(Level.NETHER)) throw new IllegalArgumentException("Filtered light supports the Overworld and Nether only");
         if (context.policy().minY() != level.getMinY() || context.policy().maxY() > level.getMaxY() + 1) {
             throw new IllegalArgumentException("Protection bounds do not fit the light world");
         }
@@ -106,20 +106,45 @@ public final class FilteredLight {
         return solve(states, minY, maxY, work);
     }
 
-    private record ChunkSnapshot(LevelChunk source, SectionVisibility[] masks, int[] boundary, boolean[] oreSections, boolean[][] authorizedColumns) {
+    private record ChunkSnapshot(LevelChunk source, SectionVisibility[] masks, com.evanchubbuck.blindstone.TerrainBoundary.Columns boundary, boolean[] oreSections, boolean[][] authorizedColumns, PalettedContainer<BlockState>[] frozen, boolean[] air) {
+        /** Detach every section a worker could read. Rock that stays wholly concealed is never read. */
+        void freeze(com.evanchubbuck.blindstone.ConcealmentPolicy policy, int minY, int maxY) {
+            for (int i = 0; i < frozen.length; i++) {
+                int bottom = (source.getMinSectionY() + i) * 16;
+                if (bottom + 16 <= minY || bottom >= maxY) continue;
+                var section = source.getSections()[i];
+                air[i] = section.hasOnlyAir();
+                boolean concealed = policy.terrainEnabled() && masks[i].count() == 0
+                        && policy.protects(bottom) && bottom + 16 <= policy.maxY()
+                        && bottom + 16 <= Math.max(policy.exteriorMinY(), boundary == null ? policy.exteriorMinY() : boundary.minimum());
+                if (!air[i] && !concealed) frozen[i] = section.getStates().copy();
+            }
+        }
+        BlockState frozenState(int section, int x, int y, int z) {
+            if (frozen[section] != null) return frozen[section].get(x, y, z);
+            if (air[section]) return AIR;
+            throw new IllegalStateException("Light worker requested a section that was not captured");
+        }
+        BlockState state(int section, int x, int y, int z, boolean detached) {
+            return detached ? frozenState(section, x, y, z) : source.getSections()[section].getBlockState(x, y, z);
+        }
         BlockState filtered(com.evanchubbuck.blindstone.ConcealmentPolicy policy, int x, int y, int z) {
+            return filtered(policy, x, y, z, false);
+        }
+        BlockState filtered(com.evanchubbuck.blindstone.ConcealmentPolicy policy, int x, int y, int z, boolean detached) {
             int section = source.getSectionIndex(y);
             int lx=x&15, ly=y&15, lz=z&15;
             if (policy.protects(y) && !masks[section].isRevealed(lx,ly,lz)) {
-                if (policy.terrainEnabled() && (y < policy.exteriorMinY() || boundary != null && y < boundary[lz*16+lx]))
+                if (policy.terrainEnabled() && (y < policy.exteriorMinY() || boundary != null && y < boundary.at(lx, lz)))
                     return policy.replacement(y);
-                var state = source.getSections()[section].getBlockState(lx,ly,lz);
+                var state = state(section,lx,ly,lz,detached);
                 return oreSections[section] && policy.ores().hides(state,y) ? policy.replacement(y) : state;
             }
-            return source.getSections()[section].getBlockState(lx,ly,lz);
+            return state(section,lx,ly,lz,detached);
         }
     }
 
+    @SuppressWarnings("unchecked")
     private static ChunkSnapshot captureChunk(LevelChunk chunk, Map<Integer,SectionVisibility> masks,
             com.evanchubbuck.blindstone.ConcealmentPolicy policy) {
         var sections = new SectionVisibility[chunk.getSections().length];
@@ -135,9 +160,10 @@ public final class FilteredLight {
             }
             ores[i]=policy.ores().mayHide(chunk.getSections()[i],sectionY*16);
         }
-        int[] boundary=policy.terrainEnabled() && policy.exteriorMinY()<policy.maxY()
-                ? com.evanchubbuck.blindstone.TerrainBoundary.snapshot(chunk) : null;
-        return new ChunkSnapshot(chunk,sections,boundary,ores,columns);
+        var boundary=policy.terrainEnabled() && policy.exteriorMinY()<policy.maxY()
+                ? com.evanchubbuck.blindstone.TerrainBoundary.columns(chunk) : null;
+        return new ChunkSnapshot(chunk,sections,boundary,ores,columns,
+                (PalettedContainer<BlockState>[]) new PalettedContainer<?>[sections.length],new boolean[sections.length]);
     }
 
     @FunctionalInterface
@@ -261,6 +287,8 @@ public final class FilteredLight {
     }
 
     private static void appendLayer(int section, byte[] data, BitSet mask, BitSet empty, List<byte[]> updates) {
+        // A provably dark layer has no payload on the wire.
+        if (data == null) { empty.set(section); return; }
         boolean dark = true;
         for (byte value : data) if (value != 0) { dark = false; break; }
         if (dark) empty.set(section);
@@ -314,25 +342,49 @@ public final class FilteredLight {
 
     public static Job begin(ChunkPos center, PacketFilter.Context context) { return new Job(center, context); }
 
+    // Light levels are always 0..15. Each job owns its arrays; writing one nibble
+    // preserves the adjacent voxel, including when a cooperative slice yields.
+    static int getLight(byte[] values, int index) {
+        return (values[index >> 1] >>> ((index & 1) * 4)) & 15;
+    }
+
+    static void setLight(byte[] values, int index, int value) {
+        int shift = (index & 1) * 4;
+        int address = index >> 1;
+        values[address] = (byte) ((values[address] & ~(15 << shift)) | (value << shift));
+    }
+
+    /** Copy one 16-voxel X row, excluding both sides of the halo. */
+    static void packRow(byte[] source, int firstCell, byte[] target, int byteOffset) {
+        int start = firstCell >> 1;
+        if ((firstCell & 1) == 0) {
+            System.arraycopy(source, start, target, byteOffset, 8);
+            return;
+        }
+        // Our 15-cell halo puts the first output cell in the high nibble.
+        for (int n = 0; n < 8; n++)
+            target[byteOffset + n] = (byte) (((source[start + n] & 0xff) >>> 4) | (source[start + n + 1] << 4));
+    }
+
     /** Cooperative job. Its frozen masks and world revision must remain current until publication. */
     public static final class Job {
         private enum Phase { CAPTURE, BOUNDARY, INITIALIZE, SKY_SEED, SKY_FLOOD, BLOCK_SEED, BLOCK_FLOOD, PACK, DONE }
         private final ChunkPos center;
         private final PacketFilter.Context context;
         private final ChunkSnapshot[] loaded = new ChunkSnapshot[9];
-        private final BlockState[][] states;
+        private BlockState[][] states;
         private final int cellCount;
         private final boolean[] opaqueSections;
-        private final boolean[] opaqueColumnSlabs;
-        private final boolean[] directSkyColumnSlabs;
-        private final boolean[] airColumnSlabs;
-        private final boolean[] darkBlockColumnSlabs;
+        private boolean[] opaqueColumnSlabs;
+        private boolean[] directSkyColumnSlabs;
+        private boolean[] airColumnSlabs;
+        private boolean[] darkBlockColumnSlabs;
         private final BlockState[] boundaryStates = new BlockState[PLANE];
         private final byte[] boundarySky = new byte[PLANE];
         private final byte[] boundaryBlock = new byte[PLANE];
-        private final byte[] sky;
-        private final byte[] block;
-        private final Queue queue;
+        private byte[] sky;
+        private byte[] block;
+        private Queue queue;
         private final int worldMin;
         private final int worldMax;
         private final int minY;
@@ -345,7 +397,9 @@ public final class FilteredLight {
         private final byte[][] skyLayers;
         private final byte[][] blockLayers;
         private final BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
-        private Phase phase = Phase.CAPTURE;
+        private static final int NO_ROOF = Integer.MIN_VALUE;
+        private int flatRoof = NO_ROOF;
+        private Phase phase = Phase.BOUNDARY;
         private int offset;
         private int incomingSky;
         private int incomingBlock;
@@ -363,7 +417,7 @@ public final class FilteredLight {
             this.center = center;
             this.context = context;
             requireThread();
-            if (!context.level().dimension().equals(Level.OVERWORLD) && !context.level().dimension().equals(Level.NETHER)) throw new IllegalArgumentException("Filtered light supports the Overworld only");
+            if (!context.level().dimension().equals(Level.OVERWORLD) && !context.level().dimension().equals(Level.NETHER)) throw new IllegalArgumentException("Filtered light supports the Overworld and Nether only");
             worldMin = context.level().getMinY();
             worldMax = context.level().getMaxY() + 1;
             if (context.policy().minY() != worldMin || context.policy().maxY() > worldMax) throw new IllegalArgumentException("Invalid light policy bounds");
@@ -397,14 +451,9 @@ public final class FilteredLight {
             int cells = Math.toIntExact((long) height * PLANE);
             if (cells < 1 || cells > 2_000_000) throw new BudgetExceededException("Filtered light job exceeds cell bound");
             cellCount=cells;
-            states = new BlockState[height/16][];
             // A whole halo slab below every terrain boundary with no private mask is
             // exactly replacement rock. Do not reconstruct its half-million dark cells.
             opaqueSections = new boolean[height / 16];
-            opaqueColumnSlabs=new boolean[height/16*PLANE];
-            directSkyColumnSlabs=new boolean[opaqueColumnSlabs.length];
-            airColumnSlabs=new boolean[opaqueColumnSlabs.length];
-            darkBlockColumnSlabs=new boolean[opaqueColumnSlabs.length];
             for (int slab=0;slab<opaqueSections.length;slab++) {
                 int bottom=minY+slab*16;
                 boolean opaque=context.policy().terrainEnabled() && bottom>=worldMin
@@ -413,23 +462,77 @@ public final class FilteredLight {
                     int section=snapshot.source().getSectionIndex(bottom);
                     if (snapshot.masks()[section].count()!=0) opaque=false;
                     if (bottom+16>context.policy().exteriorMinY()) {
-                        if (snapshot.boundary()==null) opaque=false;
-                        else for(int boundary:snapshot.boundary()) if(bottom+16>boundary) {opaque=false;break;}
+                        if (snapshot.boundary() == null || bottom + 16 > snapshot.boundary().minimum()) opaque = false;
                     }
                 }
                 opaqueSections[slab]=opaque;
             }
-            sky = new byte[cells];
-            block = new byte[cells];
-            queue = new Queue(cells);
             minX = Math.subtractExact(Math.multiplyExact(center.x(), 16), HALO);
             minZ = Math.subtractExact(Math.multiplyExact(center.z(), 16), HALO);
             lightMinSection = Math.floorDiv(worldMin, 16) - 1;
             int sectionCount = (worldMax - worldMin) / 16 + 2;
             skyLayers = new byte[sectionCount][];
             blockLayers = new byte[sectionCount][];
+            flatRoof = flatRoofCandidate();
         }
 
+        /**
+         * A continuous opaque roof cuts off all skylight below it. Only the
+         * viewer's private cells can emit there, since the remaining cells are
+         * replacement rock. A palette that could contain an authorized emitter
+         * makes the general solver responsible for deciding which cells emit.
+         */
+        private int flatRoofCandidate() {
+            var policy = context.policy();
+            if (!policy.terrainEnabled() || loaded[4] == null || loaded[4].boundary() == null
+                    || maxY >= worldMax || !context.level().dimensionType().hasSkyLight()) return NO_ROOF;
+            int roof = Math.max(policy.exteriorMinY(), loaded[4].boundary().at(0, 0));
+            if (roof < minY || roof >= policy.maxY()) return NO_ROOF;
+            for (var snapshot : loaded) {
+                if (snapshot == null) continue; // Missing columns are opaque throughout.
+                if (Math.max(policy.exteriorMinY(), snapshot.boundary().minimum()) != roof
+                        || Math.max(policy.exteriorMinY(), snapshot.boundary().maximum()) != roof) return NO_ROOF;
+                var source = snapshot.source();
+                int roofSection = source.getSectionIndex(roof);
+                for (int i = 0; i <= roofSection; i++) {
+                    if (snapshot.masks()[i].count() != 0
+                            && source.getSections()[i].maybeHas(state -> state.getLightEmission() != 0))
+                        return NO_ROOF;
+                }
+                for (int i = roofSection + 1; i < source.getSectionIndex(maxY); i++)
+                    if (!source.getSections()[i].hasOnlyAir() || snapshot.oreSections()[i]) return NO_ROOF;
+            }
+            return roof;
+        }
+
+        // Checked one column at a time within the cooperative boundary phase.
+        // The single partial section above the surface needs at most 15 reads.
+        private boolean sealedColumn(ChunkSnapshot snapshot, int x, int z) {
+            if (boundaryStates[offset] != AIR || boundarySky[offset] != 15 || boundaryBlock[offset] != 0)
+                return false;
+            var roof = snapshot.filtered(context.policy(), x, flatRoof, z);
+            if (roof.getLightDampening() != 15 || roof.getLightEmission() != 0) return false;
+            for (int y = flatRoof + 1; (y & 15) != 0; y++)
+                if (snapshot.filtered(context.policy(), x, y, z) != AIR) return false;
+            return true;
+        }
+
+        // The scheduler reserves the worst case before construction. Only materialize
+        // propagation storage if the boundary pass could not prove the light field.
+        private void allocatePropagation() {
+            // Last world read before a worker may take over. PACK returns to this thread.
+            for (var snapshot : loaded) if (snapshot != null) snapshot.freeze(context.policy(), minY, maxY);
+            states = new BlockState[height / 16][];
+            opaqueColumnSlabs=new boolean[height/16*PLANE];
+            directSkyColumnSlabs=new boolean[opaqueColumnSlabs.length];
+            airColumnSlabs=new boolean[opaqueColumnSlabs.length];
+            darkBlockColumnSlabs=new boolean[opaqueColumnSlabs.length];
+            sky = new byte[(cellCount + 1) / 2];
+            block = new byte[(cellCount + 1) / 2];
+            queue = new Queue(cellCount);
+        }
+
+        boolean hasPropagationStorage() { return states != null; }
         public boolean isDone() { return phase == Phase.DONE; }
         public long totalOperations() { return totalOperations; }
         public long totalNanos() { return totalNanos; }
@@ -439,14 +542,32 @@ public final class FilteredLight {
             return result;
         }
 
+        /** Phases between the last world capture and packet assembly use only this job's arrays. */
+        boolean detached() { return phase.ordinal() < Phase.PACK.ordinal() && phase != Phase.BOUNDARY; }
+
+        /** Run the detached phases to completion on one worker. The caller must hand the job over
+         * safely and must not step it until this returns. Cancellation leaves it unfinished. */
+        void compute(java.util.function.BooleanSupplier cancelled) {
+            long start = System.nanoTime();
+            long operations = 0;
+            for (int n = 0; detached(); n++) {
+                if ((n & 255) == 0 && cancelled.getAsBoolean()) break;
+                operations += one(4096);
+            }
+            totalOperations += operations;
+            totalNanos += System.nanoTime() - start;
+        }
+
         /** Returns consumed work units. No background world access and no unbounded flood phase. */
-        public int step(int maxOperations, long maxNanos) {
+        public int step(int maxOperations, long maxNanos) { return step(maxOperations, maxNanos, false); }
+
+        int step(int maxOperations, long maxNanos, boolean stopWhenDetached) {
             requireThread();
             if (maxOperations < 1 || maxNanos < 1) throw new IllegalArgumentException("Positive light slice budget required");
             long start = System.nanoTime();
             int operations = 0;
             boolean expired=false;
-            while (!isDone() && operations < maxOperations && !expired) {
+            while (!isDone() && operations < maxOperations && !expired && !(stopWhenDetached && detached())) {
                 var current=phase;
                 long phaseStart=System.nanoTime();
                 do {
@@ -480,21 +601,21 @@ public final class FilteredLight {
                     boolean columnAuthorized=false;
                     boolean oreSection=false;
                     int boundary=Integer.MIN_VALUE;
-                    net.minecraft.world.level.chunk.LevelChunkSection section=null;
+                    int section=-1;
                     SectionVisibility mask=SectionVisibility.none();
                     if(y>=worldMin && y<worldMax && snapshot!=null) {
                         int si=snapshot.source().getSectionIndex(y);
-                        section=snapshot.source().getSections()[si];
+                        section=si;
                         mask=snapshot.masks()[si];
                         columnAuthorized=snapshot.authorizedColumns()[si]!=null && snapshot.authorizedColumns()[si][(worldZ&15)*16+(worldX&15)];
                         oreSection=snapshot.oreSections()[si];
-                        boundary=policy.terrainEnabled()?Math.max(policy.exteriorMinY(),snapshot.boundary()==null?policy.exteriorMinY():snapshot.boundary()[(worldZ&15)*16+(worldX&15)]):Integer.MIN_VALUE;
+                        boundary=policy.terrainEnabled()?Math.max(policy.exteriorMinY(),snapshot.boundary()==null?policy.exteriorMinY():snapshot.boundary().at(worldX, worldZ)):Integer.MIN_VALUE;
                         hidden=!columnAuthorized && policy.protects(y) && y+length<=Math.min(policy.maxY(),boundary);
                     }
                     opaqueColumnSlabs[(relativeY/16)*PLANE+column]=(snapshot==null || !columnAuthorized
                             && policy.protects(y&~15) && (y&~15)+16<=Math.min(policy.maxY(),boundary)) && y>=worldMin && y<worldMax;
-                    boolean publicAir=section!=null && section.hasOnlyAir() && (!policy.terrainEnabled()
-                            || y>=policy.maxY() || y>=Math.max(policy.exteriorMinY(),snapshot.boundary()==null?policy.exteriorMinY():snapshot.boundary()[(worldZ&15)*16+(worldX&15)]));
+                    boolean publicAir=section>=0 && snapshot.air()[section] && (!policy.terrainEnabled()
+                            || y>=policy.maxY() || y>=Math.max(policy.exteriorMinY(),snapshot.boundary()==null?policy.exteriorMinY():snapshot.boundary().at(worldX, worldZ)));
                     airColumnSlabs[(relativeY/16)*PLANE+column]=publicAir && ((y&~15)>=boundary || !policy.terrainEnabled() || (y&~15)>=policy.maxY());
                     for(int n=0;!publicAir && !opaqueColumnSlabs[(relativeY/16)*PLANE+column] && n<length;n++) {
                         BlockState state;
@@ -502,8 +623,8 @@ public final class FilteredLight {
                         else if(snapshot==null || hidden) state=OPAQUE;
                         else if(publicAir) state=AIR;
                         else if(!oreSection && (!policy.terrainEnabled() || y>=boundary || y>=policy.maxY()))
-                            state=section.getBlockState(worldX&15,(y+n)&15,worldZ&15);
-                        else state=snapshot.filtered(policy,worldX,y+n,worldZ);
+                            state=snapshot.frozenState(section,worldX&15,(y+n)&15,worldZ&15);
+                        else state=snapshot.filtered(policy,worldX,y+n,worldZ,true);
                         if(state!=AIR) {
                             int target=(relativeY+n)*PLANE+column;
                             int slab=target/(16*PLANE);
@@ -512,7 +633,7 @@ public final class FilteredLight {
                         }
                     }
                     offset+=length;
-                    if(offset==cellCount) {offset=0;phase=Phase.BOUNDARY;}
+                    if(offset==cellCount) {offset=0;phase=Phase.INITIALIZE;}
                     return hidden || publicAir?1:length;
                 }
                 case BOUNDARY -> {
@@ -530,7 +651,13 @@ public final class FilteredLight {
                         boundarySky[offset] = (byte) context.level().getBrightness(LightLayer.SKY, cursor);
                         boundaryBlock[offset] = (byte) context.level().getBrightness(LightLayer.BLOCK, cursor);
                     }
-                    if (++offset == PLANE) { offset = 0; phase = Phase.INITIALIZE; }
+                    if (flatRoof != NO_ROOF && chunk != null && !sealedColumn(chunk, minX + x, minZ + z))
+                        flatRoof = NO_ROOF;
+                    if (++offset == PLANE) {
+                        offset = 0;
+                        if (flatRoof == NO_ROOF) allocatePropagation();
+                        phase = flatRoof == NO_ROOF ? Phase.CAPTURE : Phase.PACK;
+                    }
                 }
                 case INITIALIZE -> {
                     int column = offset / height;
@@ -549,7 +676,7 @@ public final class FilteredLight {
                     }
                     int currentSlab=(y/16)*PLANE+column;
                     if((y&15)==15 && airColumnSlabs[currentSlab] && above==AIR && incomingSky==15 && incomingBlock==0) {
-                        for(int n=0;n<16;n++) sky[(y-n)*PLANE+column]=15;
+                        for(int n=0;n<16;n++) setLight(sky,(y-n)*PLANE+column,15);
                         directSkyColumnSlabs[currentSlab]=true;
                         darkBlockColumnSlabs[currentSlab]=true;
                         offset+=16;
@@ -559,7 +686,7 @@ public final class FilteredLight {
                     if(above==AIR && incomingSky==15 && incomingBlock==0 && stateAt(index)==AIR) {
                         int span=0;
                         while(span<=(y&15) && stateAt(index-span*PLANE)==AIR) {
-                            sky[index-span*PLANE]=15;span++;
+                            setLight(sky,index-span*PLANE,15);span++;
                         }
                         if((y&15)==15) {directSkyColumnSlabs[currentSlab]=true;darkBlockColumnSlabs[currentSlab]=true;}
                         offset+=span;
@@ -578,8 +705,8 @@ public final class FilteredLight {
                         incomingBlock = Math.max(state.getLightEmission(), incomingBlock - LightEngine.getLightDampeningInto(
                                 above, state, Direction.DOWN, Math.max(1, state.getLightDampening())));
                     }
-                    sky[index] = (byte) incomingSky;
-                    block[index] = (byte) incomingBlock;
+                    setLight(sky,index,incomingSky);
+                    setLight(block,index,incomingBlock);
                     int slabIndex=(y/16)*PLANE+column;
                     if((y&15)==15) {directSkyColumnSlabs[slabIndex]=true;darkBlockColumnSlabs[slabIndex]=true;}
                     directSkyColumnSlabs[slabIndex] &= incomingSky==15 && state==AIR;
@@ -610,7 +737,7 @@ public final class FilteredLight {
                     }
                     int index=y*PLANE+column;
                     int cost=1;
-                    if(sky[index]>1) {cost=7;if(hasLowerNeighbor(index)) queue.add(index);}
+                    if(getLight(sky,index)>1) {cost=7;if(hasLowerNeighbor(index)) queue.add(index);}
                     if(++offset==cellCount) {offset=0;phase=Phase.SKY_FLOOD;}
                     return cost;
                 }
@@ -627,7 +754,7 @@ public final class FilteredLight {
                         return 1;
                     }
                     int index=y*PLANE+column;
-                    if(block[index]>1) queue.add(index);
+                    if(getLight(block,index)>1) queue.add(index);
                     if(++offset==cellCount) {offset=0;phase=Phase.BLOCK_FLOOD;}
                 }
                 case BLOCK_FLOOD -> {
@@ -639,15 +766,6 @@ public final class FilteredLight {
                 case DONE -> { }
             }
             return 1;
-        }
-
-        private BlockState filtered(int x, int y, int z) {
-            if (y < worldMin || y >= worldMax) return AIR;
-            var chunk = chunk(x, z);
-            if (chunk == null) return OPAQUE;
-            int worldX = minX + x;
-            int worldZ = minZ + z;
-            return chunk.filtered(context.policy(), worldX, y, worldZ);
         }
 
         private ChunkSnapshot chunk(int x, int z) {
@@ -676,14 +794,14 @@ public final class FilteredLight {
                 int nx = x + direction.getStepX(), ny = y + direction.getStepY(), nz = z + direction.getStepZ();
                 if (inside(nx, ny, nz, height)) {
                     int to=index(nx,ny,nz);
-                    if(sky[to]<sky[from]-1 && stateAt(to).getLightDampening()<sky[from]) return true;
+                    if(getLight(sky,to)<getLight(sky,from)-1 && stateAt(to).getLightDampening()<getLight(sky,from)) return true;
                 }
             }
             return false;
         }
 
         private void propagate(byte[] light, int from) {
-            int value = light[from];
+            int value = getLight(light,from);
             int x = from % WIDTH;
             int z = from / WIDTH % WIDTH;
             int y = from / PLANE;
@@ -691,10 +809,10 @@ public final class FilteredLight {
                 int nx = x + direction.getStepX(), ny = y + direction.getStepY(), nz = z + direction.getStepZ();
                 if (!inside(nx, ny, nz, height)) continue;
                 int to = index(nx, ny, nz);
-                if (value - 1 <= light[to]) continue;
+                if (value - 1 <= getLight(light,to)) continue;
                 int next = value - LightEngine.getLightDampeningInto(stateAt(from), stateAt(to), direction,
                         Math.max(1, stateAt(to).getLightDampening()));
-                if (next > light[to]) { light[to] = (byte) next; if (next > 1) queue.add(to); }
+                if (next > getLight(light,to)) { setLight(light,to,next); if (next > 1) queue.add(to); }
             }
         }
 
@@ -714,7 +832,14 @@ public final class FilteredLight {
             if (packCell == 0) {
                 // An entire analytically concealed section is uniformly dark and requires no voxel scan.
                 if (sectionY + 16 <= minY || sectionY>=minY && sectionY<maxY && opaqueSections[(sectionY-minY)/16]) {
-                    skyLayers[packSection] = new byte[2048]; blockLayers[packSection] = new byte[2048];
+                    packSection++; return;
+                }
+                if (flatRoof != NO_ROOF && sectionY < safeCopyY) {
+                    if (sectionY + 15 > flatRoof) {
+                        var layer = new byte[2048];
+                        Arrays.fill(layer, Math.max(0, flatRoof + 1 - sectionY) * 128, layer.length, (byte) 0xff);
+                        skyLayers[packSection] = layer;
+                    }
                     packSection++; return;
                 }
                 rawSky = rawBlock = inheritedSky = false;
@@ -725,7 +850,6 @@ public final class FilteredLight {
                             .getDataLayerData(SectionPos.of(center.x(), lightMinSection + packSection, center.z()));
                     if (skyData != null) { skyLayers[packSection] = skyData.copy().getData(); rawSky = true; }
                     if (blockData != null) blockLayers[packSection] = blockData.copy().getData();
-                    else blockLayers[packSection]=new byte[2048];
                     // Vanilla BlockLightSectionStorage returns zero for a missing layer.
                     rawBlock=true;
                     // A missing sky layer inherits the next layer's bottom plane at every Y.
@@ -736,23 +860,30 @@ public final class FilteredLight {
                 if (rawSky && rawBlock) { packSection++; return; }
             }
             int x = packCell & 15, z = packCell >> 4 & 15, y = sectionY + (packCell >> 8);
-            int s, b;
             if (y >= minY && y < maxY) {
                 int index = index(x + HALO, y - minY, z + HALO);
-                s = sky[index]; b = block[index];
-            } else if (y >= safeCopyY) {
-                cursor.set(center.x() * 16 + x, y, center.z() * 16 + z);
-                s = rawSky ? 0 : context.level().getBrightness(LightLayer.SKY, cursor);
-                b = rawBlock ? 0 : context.level().getBrightness(LightLayer.BLOCK, cursor);
-            } else { s = y >= worldMax && context.level().dimensionType().hasSkyLight() ? 15 : 0; b = 0; }
-            int shift = (packCell & 1) * 4;
-            if (!rawSky) skyLayers[packSection][packCell >> 1] |= (byte) (s << shift);
-            if (!rawBlock) blockLayers[packSection][packCell >> 1] |= (byte) (b << shift);
-            if(inheritedSky && packCell==255) {
-                for(int layer=1;layer<16;layer++) System.arraycopy(skyLayers[packSection],0,skyLayers[packSection],layer*128,128);
-                packCell=0;packSection++;return;
+                // When safeCopyY == worldMax, the upper boundary belongs to
+                // both ranges. Never write a copied or absent engine layer.
+                if (!rawSky) packRow(sky, index, skyLayers[packSection], packCell >> 1);
+                if (!rawBlock) packRow(block, index, blockLayers[packSection], packCell >> 1);
+                packCell += 16;
+            } else {
+                int s, b;
+                if (y >= safeCopyY) {
+                    cursor.set(center.x() * 16 + x, y, center.z() * 16 + z);
+                    s = rawSky ? 0 : context.level().getBrightness(LightLayer.SKY, cursor);
+                    b = rawBlock ? 0 : context.level().getBrightness(LightLayer.BLOCK, cursor);
+                } else { s = y >= worldMax && context.level().dimensionType().hasSkyLight() ? 15 : 0; b = 0; }
+                int shift = (packCell & 1) * 4;
+                if (!rawSky) skyLayers[packSection][packCell >> 1] |= (byte) (s << shift);
+                if (!rawBlock) blockLayers[packSection][packCell >> 1] |= (byte) (b << shift);
+                packCell++;
             }
-            if (++packCell == 4096) { packCell = 0; packSection++; }
+            if (inheritedSky && packCell == 256) {
+                for(int layer=1;layer<16;layer++) System.arraycopy(skyLayers[packSection],0,skyLayers[packSection],layer*128,128);
+                packCell=4096;
+            }
+            if (packCell == 4096) { packCell = 0; packSection++; }
         }
     }
 

@@ -64,37 +64,7 @@ public final class VisibilityEvaluator {
         int radius = Math.max(range, CAMERA_DISTANCE) + 1;
         BlockPos origin = BlockPos.containing(view.eyes());
         BlockPos min = origin.offset(-radius, -radius, -radius), max = origin.offset(radius, radius, radius);
-        return captureBounds(level, min, max);
-    }
-
-    private static GeometrySnapshot captureBounds(ServerLevel level, BlockPos min, BlockPos max) {
-        if (!level.getServer().isSameThread()) throw new IllegalStateException("Geometry must be captured on the server thread");
-        int minChunkX=min.getX()>>4, minChunkZ=min.getZ()>>4;
-        int width=(max.getX()>>4)-minChunkX+1, depth=(max.getZ()>>4)-minChunkZ+1;
-        // Fixed geometry bounds allow at most four chunks on either horizontal axis.
-        if(width<1 || depth<1 || width>4 || depth>4) throw new IllegalArgumentException("Geometry exceeds chunk bounds");
-        var loaded=new LevelChunk[width*depth];
-        for(int z=0;z<depth;z++) for(int x=0;x<width;x++)
-            loaded[z*width+x]=level.getChunkSource().getChunkNow(minChunkX+x,minChunkZ+z);
-        // Resolve availability and states from the same already-loaded identities. Avoid boxed
-        // chunk-map probes and ServerLevel.getBlockState's second chunk lookup for every cell.
-        var source=new net.minecraft.world.level.BlockGetter() {
-            private LevelChunk chunk(BlockPos pos) {
-                int x=(pos.getX()>>4)-minChunkX,z=(pos.getZ()>>4)-minChunkZ;
-                return x<0||z<0||x>=width||z>=depth?null:loaded[z*width+x];
-            }
-            @Override public int getHeight() {return level.getHeight();}
-            @Override public int getMinY() {return level.getMinY();}
-            @Override public net.minecraft.world.level.block.entity.BlockEntity getBlockEntity(BlockPos pos) {return null;}
-            @Override public net.minecraft.world.level.material.FluidState getFluidState(BlockPos pos) {return getBlockState(pos).getFluidState();}
-            @Override public net.minecraft.world.level.block.state.BlockState getBlockState(BlockPos pos) {
-                var chunk=chunk(pos);
-                return chunk==null || !level.isInsideBuildHeight(pos)
-                        ? net.minecraft.world.level.block.Blocks.BEDROCK.defaultBlockState() : chunk.getBlockState(pos);
-            }
-            boolean available(BlockPos pos) {return level.isInsideBuildHeight(pos) && chunk(pos)!=null;}
-        };
-        return GeometrySnapshot.capture(source,min,max,source::available);
+        return GeometrySnapshot.captureLoaded(level, min, max);
     }
 
     /** Exact cells for the eyes-to-target box with one neighbor halo; oversized paths fail closed. */
@@ -114,26 +84,46 @@ public final class VisibilityEvaluator {
         BlockPos a = BlockPos.containing(from), b = BlockPos.containing(to);
         BlockPos min = new BlockPos(Math.min(a.getX(), b.getX()) - 1, Math.min(a.getY(), b.getY()) - 1, Math.min(a.getZ(), b.getZ()) - 1);
         BlockPos max = new BlockPos(Math.max(a.getX(), b.getX()) + 1, Math.max(a.getY(), b.getY()) + 1, Math.max(a.getZ(), b.getZ()) + 1);
-        return captureBounds(level, min, max);
+        return GeometrySnapshot.captureLoaded(level, min, max);
     }
 
     /** Strict point sight for entities: the complete segment, including its end cell, must be clear. */
     public static SightResult clearSight(GeometrySnapshot geometry, Vec3 from, Vec3 to, int maxRayWork) {
-        return pointSight(geometry, from, to, maxRayWork, false);
+        return pointSight(geometry, from, to, null, maxRayWork, false);
     }
 
     public static SightResult clearCameraPath(GeometrySnapshot geometry, Vec3 from, Vec3 to, int maxRayWork) {
-        return pointSight(geometry, from, to, maxRayWork, true);
+        return pointSight(geometry, from, to, null, maxRayWork, true);
     }
 
-    private static SightResult pointSight(GeometrySnapshot geometry, Vec3 from, Vec3 to, int maxRayWork, boolean collision) {
+    /** The eye samples of a block discovery job. Only the destination may be opaque. */
+    public static SightResult blockSight(GeometrySnapshot geometry, Vec3 eyes, BlockPos target, int maxRayWork) {
+        return pointSight(geometry, eyes, Vec3.atCenterOf(target), target, maxRayWork, false);
+    }
+
+    private static SightResult pointSight(GeometrySnapshot geometry, Vec3 from, Vec3 to, BlockPos target,
+                                          int maxRayWork, boolean collision) {
         checkPoints(from, to);
         if (!geometry.hasSightGeometry()) throw new IllegalArgumentException("Availability-only body snapshot cannot authorize sight");
         if (maxRayWork < 1 || maxRayWork > 20_000_000) throw new IllegalArgumentException("Point sight work budget outside fixed bounds");
         Budget budget = new Budget(maxRayWork);
-        Ray status = new RayCursor(from, to, null, collision).advance(geometry, budget);
+        Ray status;
+        if (target == null) {
+            status = new RayCursor(from, to, null, collision).advance(geometry, budget);
+        } else {
+            var ray = new RayCursor();
+            status = Ray.BLOCKED;
+            for (var point : SAMPLES) {
+                status = ray.reset(from, samplePoint(target, point), target, false).advance(geometry, budget);
+                if (status != Ray.BLOCKED) break;
+            }
+        }
         return new SightResult(status == Ray.CLEAR, status != Ray.EXHAUSTED && !budget.unavailable,
                 budget.used, geometry.blocks());
+    }
+
+    private static Vec3 samplePoint(BlockPos pos, double[] point) {
+        return new Vec3(pos.getX() + point[0], pos.getY() + point[1], pos.getZ() + point[2]);
     }
 
     private static void checkPoints(Vec3 from, Vec3 to) {
@@ -249,6 +239,7 @@ public final class VisibilityEvaluator {
     public static final class Job {
         private final GeometrySnapshot geometry;
         private final Viewpoint view;
+        private final GeometrySnapshot.Reach reach;
         private final List<BlockPos> candidates = new ArrayList<>();
         private final List<Vec3> origins = new ArrayList<>();
         private final Map<Long, Map<Integer, BitSet>> completedBits = new HashMap<>();
@@ -261,6 +252,8 @@ public final class VisibilityEvaluator {
         private int candidate;
         private int origin;
         private int sample;
+        // Mutable tracing state belongs to this viewer job, never to the snapshot.
+        private final RayCursor reusableRay = new RayCursor();
         private RayCursor ray;
 
         private Job(GeometrySnapshot geometry, Viewpoint view, ConcealmentPolicy policy, int range,
@@ -275,17 +268,20 @@ public final class VisibilityEvaluator {
             safetyComplete = safety(geometry, new SafetyInput(List.of(new BodyPath(view.body(), null)), MAX_MOVEMENT_SEGMENT), policy, completedBits);
             origins.add(view.eyes());
             cameraOffset = view.thirdPerson() ? 0 : CAMERA_OFFSETS.length;
-            BlockPos center = BlockPos.containing(view.eyes());
             BitSet reachable=geometry.reachableSightCells(view.eyes());
+            reach=geometry.reach(reachable);
             // Import this viewer's immutable masks once. Primitive lookup avoids a boxed
             // chunk key allocation for every reachable candidate in the snapshot volume.
             var knownChunks = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<Map<Integer,SectionVisibility>>(known.size());
             known.forEach((key,sections)->knownChunks.put(key.longValue(),sections));
             var cursor = new BlockPos.MutableBlockPos();
-            for (int y = -range; y <= range; y++) for (int z = -range; z <= range; z++) for (int x = -range; x <= range; x++) {
-                BlockPos pos = cursor.set(center.getX()+x,center.getY()+y,center.getZ()+z);
-                if (policy.protects(pos.getY()) && eligible.test(pos) && geometry.reachableSightCell(reachable,pos)
+            // Snapshot indices already follow Y/Z/X order. A center outside the
+            // original candidate cube is necessarily farther than the range.
+            for (int i = reachable.nextSetBit(0); i >= 0; i = reachable.nextSetBit(i + 1)) {
+                var pos = geometry.positionAt(i, cursor);
+                if (policy.protects(pos.getY())
                         && view.eyes().distanceToSqr(pos.getX()+0.5,pos.getY()+0.5,pos.getZ()+0.5) <= range * range
+                        && eligible.test(pos)
                         && !knownChunks.getOrDefault(ChunkPos.pack(pos), Map.of()).getOrDefault(pos.getY() >> 4, SectionVisibility.none())
                             .isRevealed(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15))
                     candidates.add(pos.immutable());
@@ -297,6 +293,8 @@ public final class VisibilityEvaluator {
         public int completedCandidates() { return candidate; }
         public int totalCandidates() { return candidates.size(); }
         public boolean intersectsChanged(BlockPos pos) { return geometry.intersectsChanged(pos); }
+        /** Evidence outlives the job without retaining its geometry. */
+        public GeometrySnapshot.Reach reach() { return reach; }
         public boolean intersectsChanged(ChunkPos chunk) { return geometry.intersectsChanged(chunk); }
         public List<Vec3> cameraOrigins() { return List.copyOf(origins); }
 
@@ -331,7 +329,7 @@ public final class VisibilityEvaluator {
                             (cameraCorner & 1) == 0 ? -CAMERA_HALF_WIDTH : CAMERA_HALF_WIDTH,
                             (cameraCorner & 2) == 0 ? -CAMERA_HALF_WIDTH : CAMERA_HALF_WIDTH,
                             (cameraCorner & 4) == 0 ? -CAMERA_HALF_WIDTH : CAMERA_HALF_WIDTH);
-                    ray = new RayCursor(view.eyes().add(corner), camera.add(corner), null, true);
+                    ray = reusableRay.reset(view.eyes().add(corner), camera.add(corner), null, true);
                 }
                 Ray status = ray.advance(geometry, budget);
                 if (status == Ray.EXHAUSTED) break;
@@ -358,9 +356,7 @@ public final class VisibilityEvaluator {
                     continue;
                 }
                 if (ray == null) {
-                    double[] point = SAMPLES[sample];
-                    ray = new RayCursor(origins.get(origin),
-                            new Vec3(pos.getX() + point[0], pos.getY() + point[1], pos.getZ() + point[2]), pos, false);
+                    ray = reusableRay.reset(origins.get(origin), samplePoint(pos, SAMPLES[sample]), pos, false);
                 }
                 Ray status = ray.advance(geometry, budget);
                 if (status == Ray.EXHAUSTED) break;
@@ -394,12 +390,12 @@ public final class VisibilityEvaluator {
 
     /** Voxel DDA with the same endpoint epsilon and axis tie order as vanilla traverseBlocks. */
     private static final class RayCursor {
-        private final Vec3 from;
-        private final Vec3 to;
-        private final BlockPos target;
-        private final boolean collision;
-        private final int signX, signY, signZ;
-        private final double deltaX, deltaY, deltaZ;
+        private Vec3 from;
+        private Vec3 to;
+        private BlockPos target;
+        private boolean collision;
+        private int signX, signY, signZ;
+        private double deltaX, deltaY, deltaZ;
         private double nextX, nextY, nextZ;
         private int x, y, z;
         private List<AABB> boxes;
@@ -407,7 +403,17 @@ public final class VisibilityEvaluator {
         private double entryFraction;
         private double blockedFraction;
 
+        private RayCursor() { }
+
         private RayCursor(Vec3 from, Vec3 to, BlockPos target, boolean collision) {
+            reset(from,to,target,collision);
+        }
+
+        /** Start only after the previous ray completed; yields retain every field. */
+        private RayCursor reset(Vec3 from, Vec3 to, BlockPos target, boolean collision) {
+            boxes = null;
+            box = 0;
+            entryFraction = blockedFraction = 0;
             this.from = from;
             this.to = to;
             this.target = target;
@@ -424,6 +430,7 @@ public final class VisibilityEvaluator {
             nextX = signX == 0 ? Double.POSITIVE_INFINITY : deltaX * (signX > 0 ? 1 - (fx - x) : fx - x);
             nextY = signY == 0 ? Double.POSITIVE_INFINITY : deltaY * (signY > 0 ? 1 - (fy - y) : fy - y);
             nextZ = signZ == 0 ? Double.POSITIVE_INFINITY : deltaZ * (signZ > 0 ? 1 - (fz - z) : fz - z);
+            return this;
         }
 
         private Ray advance(GeometrySnapshot geometry, Budget budget) {

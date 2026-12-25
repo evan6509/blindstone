@@ -11,7 +11,7 @@ public final class ViewerState {
     private final int maxChunks;
     private final int minSection;
     private final int maxSection;
-    private final Map<Long, TrackedChunk> chunks = new HashMap<>();
+    private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<TrackedChunk> chunks = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
 
     public ViewerState(int maxChunks, int minSection, int maxSection) {
         if (maxChunks < 1 || maxChunks > 4096 || minSection >= maxSection

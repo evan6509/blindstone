@@ -178,6 +178,19 @@ public final class ConfigurationGameTests {
     }
 
     @GameTest
+    public void netherLightReuseRequiresOpticallyEquivalentTargets(GameTestHelper helper) {
+        var defaults = BlindstoneConfig.defaults();
+        var nether = helper.getLevel().getServer().getLevel(net.minecraft.world.level.Level.NETHER);
+        helper.assertTrue(defaults.policyFor(nether).preservesNetherLight(), "Default Nether ores are optically identical to netherrack");
+        helper.assertTrue(!defaults.policyFor(helper.getLevel()).preservesNetherLight(), "Overworld interiors always require reconstruction");
+        for (String target : java.util.List.of("minecraft:glowstone", "minecraft:glass", "minecraft:stone_slab")) {
+            var custom = ConfigCodec.decode(ConfigCodec.encode(defaults).replace("minecraft:ancient_debris",target));
+            helper.assertTrue(!custom.policyFor(nether).preservesNetherLight(), "Custom target requires reconstruction: "+target);
+        }
+        helper.succeed();
+    }
+
+    @GameTest
     public void diagnosticEvidenceDoesNotPromoteHookLoadingToEnforcementOrTesting(GameTestHelper helper) {
         var diagnostics = diagnostics();
         diagnostics.hookLoaded(BlindstoneDiagnostics.PacketPath.CHUNK_DATA);
@@ -201,10 +214,16 @@ public final class ConfigurationGameTests {
             diagnostics.failed(BlindstoneDiagnostics.Subsystem.CHUNK_FILTER, BlindstoneDiagnostics.Failure.SERIALIZATION_FAILED);
             diagnostics.increment(BlindstoneDiagnostics.Counter.DROPPED_PACKETS);
             diagnostics.timing(BlindstoneDiagnostics.Timing.PACKET_FILTER, 100);
+            for (int i = 0; i < 10; i++) diagnostics.timing(BlindstoneDiagnostics.Timing.TICK_WORK, 999);
+            for (int i = 1; i <= 100; i++) diagnostics.timing(BlindstoneDiagnostics.Timing.TICK_WORK, i);
             var config = BlindstoneConfig.defaults().forWorldBounds(-64, 320);
             diagnostics.writeReport(destination, config, 1);
             String contents = Files.readString(destination);
             var report = JsonParser.parseString(contents).getAsJsonObject();
+            var ticks = report.getAsJsonObject("timings").getAsJsonObject("TICK_WORK");
+            helper.assertTrue(ticks.get("samples").getAsLong() == 110 && ticks.get("recentSamples").getAsInt() == 100
+                    && ticks.get("recentP95Nanos").getAsLong() == 95 && ticks.size() == 5,
+                    "Keep lifetime totals and only the aggregate nearest-rank p95 for the most recent 100 ticks");
             helper.assertTrue(report.keySet().equals(Set.of("reportSchema", "activation", "admission", "evidenceNotice", "versions", "configuration",
                     "effectiveMinY", "effectiveMaxYExclusive", "configurationGeneration", "activeViewers", "trackedChunks", "backlog",
                     "coverage", "failureCounts", "counters", "timings")), "Reports must expose only the explicit aggregate schema");

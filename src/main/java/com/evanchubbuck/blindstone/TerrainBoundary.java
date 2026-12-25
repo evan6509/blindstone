@@ -13,7 +13,7 @@ public final class TerrainBoundary {
     private static final WeakHashMap<LevelChunk, Entry> CACHE = new WeakHashMap<>();
     private static final class Entry {
         final int[] heights = new int[256];
-        int[] boundary;
+        Columns boundary;
         final java.util.BitSet dirty = new java.util.BitSet(256);
         Entry() { dirty.set(0, 256); }
     }
@@ -27,21 +27,52 @@ public final class TerrainBoundary {
         invalidateNeighbors(chunk);
     }
 
+    /** Heights come only from each column's topmost anchor, so an edit below a known one moves none. */
+    public static void invalidate(LevelChunk chunk, int x, int y, int z) {
+        var entry = CACHE.get(chunk);
+        int index = (z & 15) * 16 + (x & 15);
+        if (entry != null && !entry.dirty.get(index) && y < entry.heights[index]) ChunkFilter.invalidate(chunk);
+        else invalidate(chunk, x, z);
+    }
+
+    /** A published generation owns its array. Invalidation replaces the whole
+     * value, so simultaneous light jobs can retain it without copying 256 ints. */
+    public static final class Columns {
+        private final int[] heights;
+        private final int minimum, maximum;
+        private Columns(int[] heights) {
+            this.heights = heights;
+            int low = heights[0], high = low;
+            for (int y : heights) {
+                low = Math.min(low, y);
+                high = Math.max(high, y);
+            }
+            minimum = low;
+            maximum = high;
+        }
+        public int at(int x, int z) { return heights[(z & 15) * 16 + (x & 15)]; }
+        public int minimum() { return minimum; }
+        public int maximum() { return maximum; }
+    }
+
     public static int surface(LevelChunk chunk, int x, int z) {
+        return columns(chunk).at(x, z);
+    }
+
+    public static Columns columns(LevelChunk chunk) {
         var entry = CACHE.computeIfAbsent(chunk, ignored -> new Entry());
         if (entry.boundary == null) {
             long start = com.evanchubbuck.blindstone.diagnostics.WorkMetrics.enabled ? System.nanoTime() : 0;
-            entry.boundary = capture(chunk, entry);
+            entry.boundary = new Columns(capture(chunk, entry));
             if (com.evanchubbuck.blindstone.diagnostics.WorkMetrics.enabled) com.evanchubbuck.blindstone.diagnostics.WorkMetrics.boundaryNanos += System.nanoTime()-start;
         }
         else if (com.evanchubbuck.blindstone.diagnostics.WorkMetrics.enabled) com.evanchubbuck.blindstone.diagnostics.WorkMetrics.boundaryCacheHits++;
-        return entry.boundary[(z & 15) * 16 + (x & 15)];
+        return entry.boundary;
     }
 
     /** Detached column table for a generation-checked job; never expose the cached mutable array. */
     public static int[] snapshot(LevelChunk chunk) {
-        surface(chunk, 0, 0);
-        return CACHE.get(chunk).boundary.clone();
+        return columns(chunk).heights.clone();
     }
 
     public static int rawSurface(LevelChunk chunk,int x,int z) {
@@ -50,13 +81,11 @@ public final class TerrainBoundary {
     }
 
     public static int maximum(LevelChunk chunk) {
-        surface(chunk, 0, 0);
-        return java.util.Arrays.stream(CACHE.get(chunk).boundary).max().orElse(chunk.getMinY());
+        return columns(chunk).maximum();
     }
 
     public static int minimum(LevelChunk chunk) {
-        surface(chunk, 0, 0);
-        return java.util.Arrays.stream(CACHE.get(chunk).boundary).min().orElse(chunk.getMinY());
+        return columns(chunk).minimum();
     }
 
     public static void invalidateNeighbors(LevelChunk chunk) {
@@ -73,6 +102,15 @@ public final class TerrainBoundary {
         }
     }
 
+    /** Swapping two anchors, or two states that are neither, cannot move any terrain height. */
+    public static boolean isAnchor(net.minecraft.world.level.block.state.BlockState state) {
+        return state.is(Blocks.GRASS_BLOCK) || state.is(Blocks.STONE) || state.is(Blocks.DEEPSLATE)
+                || state.is(BlockTags.BASE_STONE_OVERWORLD) || state.is(BlockTags.DIRT)
+                || state.is(BlockTags.SAND) || state.is(BlockTags.TERRACOTTA)
+                || state.is(Blocks.GRAVEL) || state.is(Blocks.SNOW_BLOCK)
+                || state.is(Blocks.PACKED_ICE) || state.is(Blocks.BEDROCK);
+    }
+
     private static int[] rawHeights(LevelChunk chunk, Entry entry) {
         int[] heights = entry.heights;
         if (entry.dirty.isEmpty()) return heights;
@@ -81,6 +119,8 @@ public final class TerrainBoundary {
         var classifications = new java.util.IdentityHashMap<net.minecraft.world.level.block.state.BlockState, Boolean>();
         // Recompute only mutated columns. Natural terrain anchors exclude foliage, glass, water
         // and above-ground wooden structures; those stay real above the geological boundary.
+        boolean live = chunk.getLevel() instanceof net.minecraft.server.level.ServerLevel level
+                    && level.getChunkSource().getChunkNow(chunk.getPos().x(),chunk.getPos().z()) == chunk;
         for (int index = entry.dirty.nextSetBit(0); index >= 0; index = entry.dirty.nextSetBit(index + 1)) {
             if (com.evanchubbuck.blindstone.diagnostics.WorkMetrics.enabled) com.evanchubbuck.blindstone.diagnostics.WorkMetrics.boundaryScans++;
             int x = index & 15, z = index >> 4;
@@ -88,8 +128,6 @@ public final class TerrainBoundary {
             // The maintained WORLD_SURFACE height is only an upper bound: foliage, buildings
             // and fluids above rock still need classification. Detached test chunks can mutate
             // section palettes directly, so do not trust their optional heightmap.
-            boolean live = chunk.getLevel() instanceof net.minecraft.server.level.ServerLevel level
-                    && level.getChunkSource().getChunkNow(chunk.getPos().x(),chunk.getPos().z()) == chunk;
             int top = live ? Math.min(chunk.getMaxY(), chunk.getHeight(
                     net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE,x,z)+1) : chunk.getMaxY();
             for (int y = top; y >= chunk.getMinY(); y--) {
@@ -104,11 +142,7 @@ public final class TerrainBoundary {
                 if (anchor == null) {
                     if (com.evanchubbuck.blindstone.diagnostics.WorkMetrics.enabled)
                         com.evanchubbuck.blindstone.diagnostics.WorkMetrics.boundaryClassifications++;
-                    anchor = state.is(Blocks.GRASS_BLOCK) || state.is(Blocks.STONE) || state.is(Blocks.DEEPSLATE)
-                            || state.is(BlockTags.BASE_STONE_OVERWORLD) || state.is(BlockTags.DIRT)
-                            || state.is(BlockTags.SAND) || state.is(BlockTags.TERRACOTTA)
-                            || state.is(Blocks.GRAVEL) || state.is(Blocks.SNOW_BLOCK)
-                            || state.is(Blocks.PACKED_ICE) || state.is(Blocks.BEDROCK);
+                    anchor = isAnchor(state);
                     classifications.put(state, anchor);
                 }
                 if (anchor) {
@@ -122,7 +156,7 @@ public final class TerrainBoundary {
     }
 
     private static int[] capture(LevelChunk chunk, Entry entry) {
-        int[] heights=rawHeights(chunk,entry),closed=new int[256];
+        int[] heights=rawHeights(chunk,entry);
         int[][] neighbors=new int[9][];
         boolean live=false;
         neighbors[4]=heights;
@@ -135,38 +169,62 @@ public final class TerrainBoundary {
                 if(neighbor!=null) neighbors[(dz+1)*3+dx+1]=rawHeights(neighbor,CACHE.computeIfAbsent(neighbor,ignored->new Entry()));
             }
         }
-        int[] dilated=new int[256];
-        for(int z=0;z<16;z++) for(int x=0;x<16;x++) {
-            int high=Integer.MIN_VALUE;
-            for(int dz=-2;dz<=2;dz++) for(int dx=-2;dx<=2;dx++)
-                high=Math.max(high,heights[clamp(z+dz)*16+clamp(x+dx)]);
-            dilated[z*16+x]=high;
+        return closeHeights(neighbors, live ? chunk.getMaxY() : Integer.MIN_VALUE);
+    }
+
+    // A radius-two square maximum followed by a square minimum closes narrow
+    // holes. Each square separates into two one-dimensional passes. Clamping
+    // out-of-bounds samples repeats the edge, so visiting it once is sufficient.
+    static int[] closeHeights(int[][] neighbors, int missing) {
+        int[] heights = neighbors[4];
+        int[] scratch = new int[256], closed = new int[256];
+        window(heights, scratch, 1, true);
+        window(scratch, closed, 16, true);
+        window(closed, scratch, 1, false);
+        window(scratch, closed, 16, false);
+
+        // An open valley axis must remain exterior. Compute the lowest of
+        // the four 16-block horizons, including across loaded chunk seams.
+        int[] horizons = scratch;
+        java.util.Arrays.fill(horizons, Integer.MAX_VALUE);
+        int[] adjacent = new int[16];
+        for (int line = 0; line < 16; line++) {
+            horizon(heights, neighbors[3], missing, line * 16, 1, adjacent, horizons);
+            horizon(heights, neighbors[5], missing, line * 16 + 15, -1, adjacent, horizons);
+            horizon(heights, neighbors[1], missing, line, 16, adjacent, horizons);
+            horizon(heights, neighbors[7], missing, line + 240, -16, adjacent, horizons);
         }
-        // An exterior valley has an unbounded horizontal escape direction. A shaft
-        // enclosed on all four sides does not, however broad its vertical sky opening.
-        // Use the lowest opposing horizon, never a connectivity flood from public air.
-        for (int z=0;z<16;z++) for(int x=0;x<16;x++) {
-            int west=heights[z*16+x],east=west,north=west,south=west;
-            for(int n=0;n<x;n++) west=Math.max(west,heights[z*16+n]);
-            for(int n=x+1;n<16;n++) east=Math.max(east,heights[z*16+n]);
-            for(int n=0;n<z;n++) north=Math.max(north,heights[n*16+x]);
-            for(int n=z+1;n<16;n++) south=Math.max(south,heights[n*16+x]);
-            for(int n=1;n<=16;n++) {
-                west=Math.max(west,height(neighbors,x-n,z,live?chunk.getMaxY():heights[z*16+x]));
-                east=Math.max(east,height(neighbors,x+n,z,live?chunk.getMaxY():heights[z*16+x]));
-                north=Math.max(north,height(neighbors,x,z-n,live?chunk.getMaxY():heights[z*16+x]));
-                south=Math.max(south,height(neighbors,x,z+n,live?chunk.getMaxY():heights[z*16+x]));
-            }
-            int narrow=Integer.MAX_VALUE;
-            for(int dz=-2;dz<=2;dz++) for(int dx=-2;dx<=2;dx++)
-                narrow=Math.min(narrow,dilated[clamp(z+dz)*16+clamp(x+dx)]);
-            closed[z*16+x]=Math.max(narrow,Math.min(Math.min(west,east),Math.min(north,south)));
-        }
+        for (int i = 0; i < 256; i++) closed[i] = Math.max(closed[i], horizons[i]);
         return closed;
     }
-    private static int height(int[][] neighbors,int x,int z,int fallback) {
-        var table=neighbors[(Math.floorDiv(z,16)+1)*3+Math.floorDiv(x,16)+1];
-        return table==null?fallback:table[(z&15)*16+(x&15)];
+
+    private static void window(int[] input, int[] output, int step, boolean maximum) {
+        for (int line = 0; line < 16; line++) {
+            int base = step == 1 ? line * 16 : line;
+            for (int i = 0; i < 16; i++) {
+                int start = base + Math.max(0, i - 2) * step;
+                int end = base + Math.min(15, i + 2) * step;
+                int value = input[start];
+                for (int p = start + step; p <= end; p += step)
+                    value = maximum ? Math.max(value, input[p]) : Math.min(value, input[p]);
+                output[base + i * step] = value;
+            }
+        }
     }
-    private static int clamp(int n) { return Math.clamp(n, 0, 15); }
+
+    // In traversal order, the ray covers the current prefix [0,i] and the
+    // neighboring suffix [i,15]. Each prefix/suffix maximum is computed once.
+    private static void horizon(int[] current, int[] neighbor, int missing, int start, int step,
+                                int[] suffix, int[] horizons) {
+        int far = Integer.MIN_VALUE;
+        for (int i = 15; i >= 0; i--) {
+            far = Math.max(far, neighbor == null ? missing : neighbor[start + i * step]);
+            suffix[i] = far;
+        }
+        int near = Integer.MIN_VALUE;
+        for (int i = 0, index = start; i < 16; i++, index += step) {
+            near = Math.max(near, current[index]);
+            horizons[index] = Math.min(horizons[index], Math.max(near, suffix[i]));
+        }
+    }
 }

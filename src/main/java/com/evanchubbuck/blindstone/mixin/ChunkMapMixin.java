@@ -25,17 +25,24 @@ public abstract class ChunkMapMixin {
         if (runtime == null) return;
         runtime.refresh(level);
         // Vanilla normally refreshes pairing only when sections change. Visibility can change in place.
-        var players = List.copyOf(level.players());
-        if (players.isEmpty() || entityMap.isEmpty()) return;
-        var entities = List.copyOf(entityMap.values());
-        long slots = (long) entities.size() * players.size();
-        long started = System.nanoTime();
-        try {
-            for (long visited = 0; visited < slots && runtime.tryTrackingStep(); visited++) {
+        if (level.players().isEmpty() || entityMap.isEmpty()) return;
+        try (var pass = runtime.beginTracking(level)) {
+            if (pass == null) return;
+            var players = List.copyOf(level.players());
+            var entities = List.copyOf(entityMap.values());
+            long slots = (long) entities.size() * players.size();
+            for (long visited = 0; visited < slots && pass.step(); visited++) {
                 long slot = Math.floorMod(blindstone$trackingCursor++, slots);
-                ((TrackedEntityAccess) entities.get((int) (slot / players.size())))
-                        .blindstone$updatePlayer(players.get((int) (slot % players.size())));
+                var tracked = (TrackedEntityAccess) entities.get((int) (slot / players.size()));
+                // Player visibility is entirely vanilla. Skip the rest of this row.
+                if (tracked.blindstone$entity() instanceof net.minecraft.world.entity.player.Player) {
+                    long skip = Math.min(slots - visited - 1, players.size() - 1 - slot % players.size());
+                    blindstone$trackingCursor += skip;
+                    visited += skip;
+                    continue;
+                }
+                tracked.blindstone$updatePlayer(players.get((int) (slot % players.size())));
             }
-        } finally { runtime.recordTrackingWork(System.nanoTime() - started); }
+        }
     }
 }

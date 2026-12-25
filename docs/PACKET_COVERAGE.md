@@ -2,7 +2,7 @@ Current repair coverage: serialized broad openings and loaded chunk seams, exter
 
 > Mountain foundation: all position-based authorization now shares the coordinate-aware geological boundary, including chunk palettes/counts/tags/heightmaps, updates, entities/events and reconstructed lighting. Public exterior stays separate from private masks. Full mountain packet, lighting and connection fixtures complement the older underground controls. Configurable ore targeting remains a later phase.
 
-Continuation coverage: targeted ore is filtered independently of mountain geometry through the existing interceptor. Overworld Y=160 serialization, exclusive ore height bounds, Nether debris/quartz/gold/gilded-blackstone serialization, ordered tag exclusions, and delivered two-viewer ore exposure/resend have regressions. Chunk palette rebuilding and matching filtered light remain shared with the mountain implementation. Nether connection/lifecycle coverage and comprehensive ore single/multi-block/bundle tests remain incomplete. See [unaccepted checkpoint](ORE_PERFORMANCE_CHECKPOINT.md).
+Continuation coverage: targeted ore is filtered independently of mountain geometry through the existing interceptor. Overworld Y=160 serialization, exclusive ore height bounds, Nether debris/quartz/gold/gilded-blackstone serialization, ordered tag exclusions, and delivered two-viewer ore exposure/resend have regressions. Chunk palette rebuilding and matching filtered light remain shared with the mountain implementation. See [current connection and lifecycle coverage](PRIVATE_ALPHA_VALIDATION.md).
 
 # Minecraft 26.3 private-alpha packet coverage
 
@@ -15,10 +15,10 @@ The mandatory `Connection.sendPacket` wrapper runs before the event-loop hop. Li
 | Path | Private-alpha policy | Remaining validation/limit |
 | --- | --- | --- |
 | Initial chunks/resends/batches | Detached viewer-specific states, palettes, counts, block entities and heightmaps; batches wait for matching generated light and masks | Ordinary graphical batch/loading behavior and representative first-chunk delay |
-| Single/section block updates | Real states only at delivered/actively publishing authorized cells; replacement elsewhere; input packets unchanged | Mining, doors, pistons, fluids and correction-path gameplay |
+| Single/section block updates | Authorized states pass. Distant hidden entries disappear. Nearby corrections use replacement states. Inputs remain unchanged. | Mining, doors, pistons, fluids and correction-path gameplay |
 | Initial/later block entities | Concealed entries absent; authorized blocks precede entity updates | Representative content fixtures and exact profiler present/absent comparison |
 | Chunk light and later light | Cooperative filtered-state sky/block reconstruction, 15-block halo, generation caches, neighbor invalidation and coherent chunk publication | SMP latency/throughput; unknown neighbors conservatively opaque; transient under-lighting after immediate body reveal |
-| Safe upper light | Real light retained only at Y≥protectedMaxY+16, beyond maximum upward influence from protected blocks/sources | Validate extreme-height and optimization-stack behavior; bound documented in implementation |
+| Safe upper light | Overworld light retained above the proven halo attenuation bound. Default Nether ore replacements preserve vanilla light. | Validate extreme-height and optimization-stack behavior; bound documented in implementation |
 | Non-player spawn/tracking | Geometric pairing, known-spawn state, authoritative ID/type/UUID checks and explicit vanilla spawn-field adapters | Uncommon entities, combat, transitions and actual client appearance |
 | Player entities | Normal player spawn/metadata/reference behavior | Player ESP deliberately outside concealment |
 | Metadata | Actual vanilla class/field/serializer schema checked; ordinary item/name/health/variant/pose data retained; hidden entity IDs, block/global positions and particle destinations sanitized | Non-vanilla entities/serializers unsupported; visible authored/item data remains legitimate client information |

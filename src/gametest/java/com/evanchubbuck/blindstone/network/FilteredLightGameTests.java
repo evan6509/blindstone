@@ -29,18 +29,19 @@ public final class FilteredLightGameTests {
     private static final BlockState STONE = Blocks.STONE.defaultBlockState();
 
     @GameTest
-    public void mountainTorchAndShaftUseProductionFilteredLighting(GameTestHelper helper) {
+    public void mountainTorchAndShaftUseProductionFilteredLighting(GameTestHelper helper) throws ReflectiveOperationException {
         var level = helper.getLevel();
         var center = ChunkPos.containing(helper.absolutePos(new BlockPos(1, 1, 1)));
         var saved = new HashMap<BlockPos, BlockState>();
         var policy = com.evanchubbuck.blindstone.config.BlindstoneConfig.defaults()
                 .forWorldBounds(level.getMinY(), level.getMaxY() + 1).policy();
+        var authorized = new HashMap<Integer, SectionVisibility>();
         var context = new PacketFilter.Context() {
             public ServerLevel level() { return level; }
             public ConcealmentPolicy policy() { return policy; }
             public boolean isAuthorized(BlockPos pos) { return false; }
             public boolean isEntityVisible(int id) { return false; }
-            public Map<Integer, SectionVisibility> masks(ChunkPos chunk) { return Map.of(); }
+            public Map<Integer, SectionVisibility> masks(ChunkPos chunk) { return chunk.equals(center) ? authorized : Map.of(); }
         };
         var source = new BlockPos(center.x() * 16 + 8, 193, center.z() * 16 + 8);
         try {
@@ -52,6 +53,75 @@ public final class FilteredLightGameTests {
                 level.setBlock(pos, room || shaft ? AIR : STONE, 2);
             }
             level.setBlock(source, Blocks.TORCH.defaultBlockState(), 2);
+            // Exercise every value and neighboring nibble, including byte sign bits.
+            byte[] packed = new byte[9];
+            for (int left = 0; left < 16; left++) for (int right = 0; right < 16; right++) {
+                for (int i = 0; i < 17; i++) FilteredLight.setLight(packed, i, (i & 1) == 0 ? left : right);
+                for (int i = 0; i < 17; i++) helper.assertTrue(
+                        FilteredLight.getLight(packed, i) == ((i & 1) == 0 ? left : right),
+                        "Packed values round-trip without corrupting neighboring cells");
+                FilteredLight.setLight(packed, 0, 0);
+                helper.assertTrue(FilteredLight.getLight(packed, 1) == right,
+                        "Clearing a nibble preserves its neighbor");
+            }
+            // Storage and resumability checks stay outside acceptance frame timing.
+            var job = FilteredLight.begin(center, context);
+            var other = FilteredLight.begin(center, context);
+            // Storage is allocated only once the boundary pass rules out a flat roof.
+            for (var pending : new FilteredLight.Job[]{job, other}) {
+                helper.assertTrue(!pending.hasPropagationStorage(), "The boundary pass needs no propagation storage");
+                while (!pending.isDone() && !pending.hasPropagationStorage()) pending.step(1, 1_000_000_000L);
+                helper.assertTrue(pending.hasPropagationStorage(), "A shaft needs the general solver");
+            }
+            for (String name : new String[]{"sky", "block"}) {
+                var field = job.getClass().getDeclaredField(name);
+                field.setAccessible(true);
+                byte[] values = (byte[]) field.get(job);
+                helper.assertTrue(values.length == (job.cellCount() + 1) / 2,
+                        "Production " + name + " storage must pack two light values per byte; cells=" + job.cellCount() + " bytes=" + values.length);
+                helper.assertTrue(values != field.get(other), "Light values remain private to each job");
+            }
+            while (!job.isDone()) job.step(4096, 1_000_000_000L);
+            helper.assertTrue(lightAt(job.result(), false, level, source) == 0
+                    && lightAt(job.result(), true, level, source) == 0
+                    && lightAt(job.result(), true, level, source.atY(210)) == 15,
+                    "Cooperative packed light preserves hidden darkness and public skylight");
+            var bits = new BitSet(); bits.set(0, SectionVisibility.BLOCK_COUNT);
+            authorized.put(12, SectionVisibility.from(bits));
+            var staged = FilteredLight.begin(center, context);
+            var uninterrupted = FilteredLight.begin(center, context);
+            while (!staged.isDone()) staged.step(127, 1_000_000_000L);
+            while (!uninterrupted.isDone()) uninterrupted.step(2_000_000, 1_000_000_000L);
+            helper.assertTrue(Arrays.equals(encode(staged.result()), encode(uninterrupted.result())),
+                    "Yielding during packed initialization and propagation preserves every packet byte");
+            helper.assertTrue(lightAt(staged.result(), false, level, source) == 14
+                    && lightAt(staged.result(), false, level, source.east()) == 13,
+                    "Authorized torch propagates exact nonzero levels into adjacent cells");
+            var workers = new LightScheduler.MemoryBudget(32 * 1024 * 1024, LightScheduler.workers());
+            var threaded = new LightScheduler(2, 4, workers);
+            try {
+                helper.assertTrue(threaded.request(center, context, 1), "Worker job fits its budget");
+                // Hold real edits after capture. A detached worker must never observe them.
+                threaded.step(4096, 1_000_000_000L);
+                helper.assertTrue(threaded.pendingCount() == 1, "A shaft needs worker propagation");
+                level.setBlock(source, STONE, 2);
+                awaitWorker(helper, threaded, 1);
+                helper.assertTrue(Arrays.equals(encode(threaded.getReady(center, 1)), encode(uninterrupted.result())),
+                        "Worker propagation matches the cooperative result captured before a later edit");
+                level.setBlock(source, Blocks.TORCH.defaultBlockState(), 2);
+                threaded.invalidate(center);
+                helper.assertTrue(threaded.request(center, context, 2), "Replacement generation is accepted");
+                threaded.step(4096, 1_000_000_000L);
+                threaded.invalidate(center);
+                helper.assertTrue(threaded.pendingCount() == 0 && threaded.getReady(center, 2) == null,
+                        "Invalidating a running job prevents publication");
+            } finally { threaded.reset(); }
+            long limit = System.nanoTime() + 5_000_000_000L;
+            while (workers.usedBytes() != 0 && System.nanoTime() < limit) java.util.concurrent.locks.LockSupport.parkNanos(100_000);
+            helper.assertTrue(workers.usedBytes() == 0, "A cancelled worker releases its reservation after it stops");
+            helper.assertTrue(lightAt(job.result(), false, level, source) == 0,
+                    "Another job's authorization and light writes cannot alter a completed packet");
+            authorized.clear();
             var withTorch = FilteredLight.reconstruct(center, context, BUDGET);
             helper.assertTrue(lightAt(withTorch, false, level, source) == 0, "Hidden mountain torch is dark");
             helper.assertTrue(lightAt(withTorch, true, level, source) == 0, "Sky-connected narrow shaft cannot light private room");
@@ -59,6 +129,97 @@ public final class FilteredLightGameTests {
             level.setBlock(source, STONE, 2);
             helper.assertTrue(Arrays.equals(encode(withTorch), encode(FilteredLight.reconstruct(center, context, BUDGET))),
                     "Hidden mountain torch cannot change any outgoing light byte");
+        } finally { saved.forEach((pos, state) -> level.setBlock(pos, state, 2)); }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void packedRowsExcludeHaloAndPreserveBothNibbleAlignments(GameTestHelper helper) {
+        byte[] source = new byte[23], target = new byte[10];
+        for (int n = 0; n < 46; n++) FilteredLight.setLight(source, n, (n * 7 + 3) & 15);
+        for (int start = 0; start <= 30; start++) {
+            Arrays.fill(target, (byte) 0x5a);
+            FilteredLight.packRow(source, start, target, 1);
+            helper.assertTrue(target[0] == 0x5a && target[9] == 0x5a, "Adjacent packed rows remain untouched");
+            for (int x = 0; x < 16; x++)
+                helper.assertTrue(FilteredLight.getLight(target, 2 + x) == FilteredLight.getLight(source, start + x),
+                        "Every packed row must preserve its 16 exact source nibbles");
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void safeCopyExactlyAtWorldCeilingKeepsBoundaryLayersSeparate(GameTestHelper helper) {
+        var level = helper.getLevel();
+        var center = ChunkPos.containing(helper.absolutePos(BlockPos.ZERO));
+        int worldMax = level.getMaxY() + 1;
+        var policy = new ConcealmentPolicy(level.getMinY(), worldMax - 16);
+        var view = new PacketFilter.Context() {
+            public ServerLevel level() { return level; }
+            public ConcealmentPolicy policy() { return policy; }
+            public boolean isAuthorized(BlockPos pos) { return false; }
+            public boolean isEntityVisible(int id) { return false; }
+            public Map<Integer, SectionVisibility> masks(ChunkPos chunk) { return Map.of(); }
+        };
+        var job = FilteredLight.begin(center, view);
+        while (!job.isDone()) job.step(127, 1_000_000_000L);
+        var top = new BlockPos(center.x() * 16, worldMax, center.z() * 16);
+        helper.assertTrue(lightAt(job.result(), true, level, top) == 15
+                && lightAt(job.result(), true, level, top.above(15)) == 15
+                && lightAt(job.result(), false, level, top) == 0,
+                "A copied or absent upper block layer must stay dark when the sky layer is reconstructed");
+        helper.succeed();
+    }
+
+    @GameTest
+    public void flatRoofCoversDarkPrivateRoomsButRejectsOpeningsAndEmitters(GameTestHelper helper) {
+        var level = helper.getLevel();
+        var center = ChunkPos.containing(helper.absolutePos(BlockPos.ZERO));
+        var saved = new HashMap<BlockPos, BlockState>();
+        // Keep horizon lookups inside a loaded neighborhood, including the
+        // outer columns in the 15-block light halo. Use a partial top section.
+        for (int z = -2; z <= 2; z++) for (int x = -2; x <= 2; x++)
+            level.getChunk(center.x() + x, center.z() + z);
+        var top = new BlockPos(center.x() * 16 + 8, 77, center.z() * 16 + 8);
+        var room = top.atY(21);
+        var visible = context(level, Set.of(room, room.east()));
+        var policy = new ConcealmentPolicy(level.getMinY(), level.getMaxY() + 1, 64);
+        var view = new PacketFilter.Context() {
+            public ServerLevel level() { return level; }
+            public ConcealmentPolicy policy() { return policy; }
+            public boolean isAuthorized(BlockPos pos) { return visible.isAuthorized(pos); }
+            public boolean isEntityVisible(int id) { return false; }
+            public Map<Integer, SectionVisibility> masks(ChunkPos chunk) { return visible.masks(chunk); }
+        };
+        try {
+            for (int dz = -24; dz < 24; dz++) for (int dx = -24; dx < 24; dx++) {
+                var pos = top.offset(dx, 0, dz);
+                saved.put(pos, level.getBlockState(pos));
+                level.setBlock(pos, STONE, 2);
+            }
+            for (var pos : Set.of(room, room.east())) {
+                saved.put(pos, level.getBlockState(pos));
+                level.setBlock(pos, AIR, 2);
+            }
+            var dark = FilteredLight.begin(center, view);
+            while (!dark.isDone()) dark.step(31, 1_000_000_000L);
+            helper.assertTrue(!dark.hasPropagationStorage() && dark.totalOperations() < 10_000,
+                    "A sealed dark interior should need only the upper boundary and packet assembly");
+            helper.assertTrue(Arrays.equals(encode(dark.result()), encode(FilteredLight.reconstruct(center, view, BUDGET))),
+                    "Analytical sky and dark layers must agree byte for byte with full reconstruction");
+            level.setBlock(room, Blocks.TORCH.defaultBlockState(), 2);
+            var lit = FilteredLight.begin(center, view);
+            while (!lit.isDone()) lit.step(127, 1_000_000_000L);
+            helper.assertTrue(lit.hasPropagationStorage() && lightAt(lit.result(), false, level, room.east()) == 13,
+                    "An authorized deep emitter requires ordinary propagation below a flat roof");
+            level.setBlock(room, AIR, 2);
+            level.setBlock(top, AIR, 2);
+            var opened = FilteredLight.begin(center, view);
+            while (!opened.isDone()) opened.step(4096, 1_000_000_000L);
+            helper.assertTrue(lightAt(opened.result(), true, level, top) == 15,
+                    "A missing roof cell must receive sky even if the geological horizon remains closed");
+            helper.assertTrue(lightAt(opened.result(), true, level, top.below()) == 0,
+                    "A single opening must not expose protected air below it");
         } finally { saved.forEach((pos, state) -> level.setBlock(pos, state, 2)); }
         helper.succeed();
     }
@@ -272,7 +433,7 @@ public final class FilteredLightGameTests {
             level.setBlock(ore,Blocks.ANCIENT_DEBRIS.defaultBlockState(),2);level.setBlock(lamp,Blocks.GLOWSTONE.defaultBlockState(),2);
             var update=(net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket)PacketFilter.filter(
                     new net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket(ore,level.getBlockState(ore)),context);
-            helper.assertTrue(update!=null && update.getBlockState().is(Blocks.NETHERRACK),"Actual Nether update conceals native target");
+            helper.assertTrue(update==null,"Remote Nether target updates omit their coordinates");
             scheduler.request(chunk.getPos(),context,1);complete(helper,scheduler);
             var light=scheduler.getReady(chunk.getPos(),1);
             helper.assertTrue(lightAt(light,true,level,lamp)==0 && lightAt(light,false,level,lamp)==15,
@@ -313,6 +474,41 @@ public final class FilteredLightGameTests {
         helper.succeed();
     }
 
+    /** A viewer leaves, the world changes unobserved, and the same view is requested again. */
+    @GameTest
+    public void returningViewersNeverMatchLightFromBeforeAnEdit(GameTestHelper helper) {
+        var level = helper.getLevel();
+        var base = helper.absolutePos(BlockPos.ZERO);
+        var torch = new BlockPos(base.getX() + 2, 30, base.getZ() + 2);
+        var old = level.getBlockState(torch);
+        var chunk = ChunkPos.containing(torch);
+        try {
+            for (boolean watched : new boolean[] {true, false}) {
+                var memory = new LightScheduler.MemoryBudget(32 * 1024 * 1024);
+                var leaving = new LightScheduler(2, 4, memory);
+                var elsewhere = new LightScheduler(2, 4, memory);
+                level.setBlock(torch, Blocks.TORCH.defaultBlockState(), 2);
+                leaving.request(chunk, context(level, Set.of(torch)), 1);
+                complete(helper, leaving);
+                helper.assertTrue(lightAt(leaving.getReady(chunk, 1), false, level, torch) == 14, "Fixture torch is lit");
+                // Another registered viewer keeps the shared cache alive after the owner leaves.
+                elsewhere.request(new ChunkPos(chunk.x() + 9, chunk.z()), context(level, Set.of()), 1);
+                leaving.reset();
+                level.setBlock(torch, AIR, 2);
+                // With nobody in the level, even an edit outside every private mask must drop nearby results.
+                LightScheduler.changed(memory, level, watched ? torch : torch.offset(0, 60, 0), watched);
+                leaving.request(chunk, context(level, Set.of(torch)), 2);
+                complete(helper, leaving);
+                helper.assertTrue(lightAt(leaving.getReady(chunk, 2), false, level, torch) == 0,
+                        "A returning viewer must not receive light from a removed torch, watched=" + watched);
+                leaving.reset();
+                elsewhere.reset();
+                helper.assertTrue(memory.usedBytes() == 0, "Dropped results release their memory");
+            }
+        } finally { level.setBlock(torch, old, 2); }
+        helper.succeed();
+    }
+
     @GameTest
     public void schedulerInvalidatesNeighborHalosAndBoundsGlobalMemory(GameTestHelper helper) {
         var level = helper.getLevel();
@@ -333,6 +529,15 @@ public final class FilteredLightGameTests {
                     "Global memory exhaustion defers before allocating a job");
         } finally { scheduler.reset(); }
         helper.succeed();
+    }
+
+    private static void awaitWorker(GameTestHelper helper, LightScheduler scheduler, long generation) {
+        long limit = System.nanoTime() + 5_000_000_000L;
+        while (scheduler.pendingCount() != 0 && System.nanoTime() < limit) {
+            scheduler.step(8192, 2_000_000);
+            java.util.concurrent.locks.LockSupport.parkNanos(100_000);
+        }
+        helper.assertTrue(scheduler.pendingCount() == 0, "Worker generation " + generation + " must finish");
     }
 
     private static void complete(GameTestHelper helper, LightScheduler scheduler) {

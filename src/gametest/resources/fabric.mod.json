@@ -4,9 +4,11 @@
   "version": "1.0.0",
   "name": "Blindstone isolated integration tests",
   "environment": "server",
+  "mixins": ["blindstone-gametest.mixins.json"],
   "entrypoints": {
     "fabric-gametest": [
       "com.evanchubbuck.blindstone.BlindstoneGameTests",
+      "com.evanchubbuck.blindstone.ClientChunkGameTests",
       "com.evanchubbuck.blindstone.VisibilityGameTests",
       "com.evanchubbuck.blindstone.PacketFilterGameTests",
       "com.evanchubbuck.blindstone.ConfigurationGameTests",

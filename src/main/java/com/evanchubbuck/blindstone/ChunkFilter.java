@@ -8,7 +8,9 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.PalettedContainer;
+import net.minecraft.world.level.chunk.UpgradeData;
 import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.ticks.LevelChunkTicks;
 
 /** Detached vanilla chunk data used by the outgoing pipeline; matching light is supplied separately. */
 public final class ChunkFilter {
@@ -75,22 +77,23 @@ public final class ChunkFilter {
             throw new IllegalArgumentException("Mask outside protected sections");
         }
 
-        int[] boundary=policy.terrainEnabled() && policy.exteriorMinY()<policy.maxY()?TerrainBoundary.snapshot(real):null;
-        int surfaceMax = policy.terrainEnabled() && policy.exteriorMinY() < policy.maxY() ? TerrainBoundary.maximum(real) : policy.maxY();
-        int surfaceMin = policy.terrainEnabled() && policy.exteriorMinY() < policy.maxY() ? TerrainBoundary.minimum(real) : policy.maxY();
+        var boundary = policy.terrainEnabled() && policy.exteriorMinY() < policy.maxY() ? TerrainBoundary.columns(real) : null;
+        int surfaceMax = boundary == null ? policy.maxY() : boundary.maximum();
+        int surfaceMin = boundary == null ? policy.maxY() : boundary.minimum();
         // This chunk is never registered, ticked, saved, or used for world simulation.
-        LevelChunk view = new LevelChunk(level, real.getPos());
+        // Supply the detached sections to the constructor so it never builds throwaway palettes.
+        var sections = new LevelChunkSection[real.getSections().length];
         for (int i = 0; i < real.getSections().length; i++) {
             int sectionY = real.getMinSectionY() + i;
             LevelChunkSection source = real.getSections()[i];
             if (!policy.protects(sectionY * 16) || (!policy.terrainEnabled() && !policy.ores().mayHide(source, sectionY * 16)) || (sectionY * 16 >= policy.exteriorMinY()
                     && sectionY * 16 >= surfaceMax && !policy.ores().mayHide(source, sectionY * 16))) {
-                view.getSections()[i] = source.copy();
+                sections[i] = source.copy();
                 continue;
             }
             SectionVisibility mask = masks.getOrDefault(sectionY, SectionVisibility.none());
             if (mask.count() == SectionVisibility.BLOCK_COUNT) {
-                view.getSections()[i] = source.copy();
+                sections[i] = source.copy();
                 continue;
             }
             if (mask.count() != 0 && com.evanchubbuck.blindstone.diagnostics.WorkMetrics.enabled) com.evanchubbuck.blindstone.diagnostics.WorkMetrics.partialSections++;
@@ -109,7 +112,7 @@ public final class ChunkFilter {
                     int worldY=sectionY*16+y;
                     boolean revealed=mask.isRevealed(x,y,z);
                     boolean interior=policy.terrainEnabled() && (worldY<policy.exteriorMinY()
-                            || boundary!=null && worldY<boundary[z*16+x]);
+                            || boundary!=null && worldY<boundary.at(x, z));
                     if(interior && !revealed) continue;
                     var actual=source.getBlockState(x,y,z);
                     if(revealed || !hasOres || !policy.ores().hides(actual,worldY)) {
@@ -118,8 +121,10 @@ public final class ChunkFilter {
                     }
                 }
             }
-            view.getSections()[i] = new LevelChunkSection(states, source.getBiomes().copy());
+            sections[i] = new LevelChunkSection(states, source.getBiomes().copy());
         }
+        var view = new LevelChunk(level, real.getPos(), UpgradeData.EMPTY, new LevelChunkTicks<>(),
+                new LevelChunkTicks<>(), 0L, sections, null, null);
         real.getBlockEntities().forEach((pos, entity) -> {
             if (!policy.protects(real, pos.getX(), pos.getY(), pos.getZ()) || masks.getOrDefault(Math.floorDiv(pos.getY(), 16), SectionVisibility.none())
                     .isRevealed(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15)) {
@@ -127,7 +132,10 @@ public final class ChunkFilter {
                 view.getBlockEntities().put(pos, entity);
             }
         });
-        Heightmap.primeHeightmaps(view, EnumSet.allOf(Heightmap.Types.class));
+        // ClientboundLevelChunkPacketData includes exactly these maps.
+        var maps = EnumSet.allOf(Heightmap.Types.class);
+        maps.removeIf(type -> !type.sendToClient());
+        Heightmap.primeHeightmaps(view, maps);
         return new ClientboundLevelChunkPacketData(view);
     }
 }
