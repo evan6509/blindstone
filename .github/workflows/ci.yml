@@ -111,7 +111,13 @@ jobs:
           ./gradlew --no-daemon prepareAdmission
           python3 scripts/test_admission.py --accept-eula
           python3 scripts/test_admission.py --accept-eula --development-denial
+      - name: Build and test the server plugin
+        shell: bash
+        run: |
+          bash gradlew -p server-plugin --no-daemon --max-workers=1 clean build
       - name: Package and verify user downloads
+        env:
+          INCLUDE_SERVER_PLUGIN: 'true'
         run: python3 scripts/release_assets.py package
       - name: Upload verified downloads
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -145,6 +151,7 @@ jobs:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
+      INCLUDE_SERVER_PLUGIN: 'true'
       BLINDSTONE_VERSION: ${{ needs.version.outputs.version }}
       RELEASE_TAG: ${{ needs.version.outputs.tag }}
     steps:

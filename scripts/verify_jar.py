@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from server_asset import FILENAME
 import sys
 from zipfile import ZipFile
 
@@ -16,7 +17,8 @@ def require(condition, message):
 def verify(directory="build/libs", version=None, commit=None):
     properties = dict(line.split("=", 1) for line in Path("gradle.properties").read_text().splitlines() if "=" in line)
     version = (version or os.environ.get("BLINDSTONE_VERSION") or properties["mod_version"]) + "+mc" + properties["minecraft_version"]
-    jars = [p for p in Path(directory).glob("*.jar") if not p.name.endswith("-sources.jar")]
+    jars = [p for p in Path(directory).glob("*.jar") if not p.name.endswith("-sources.jar")
+            and not (os.environ.get("INCLUDE_SERVER_PLUGIN") == "true" and p.name == FILENAME)]
     require(len(jars) == 1, "Expected exactly one installable JAR; run clean build")
     jar = jars[0]
     require(jar.name == f"blindstone-{version}.jar", "Unexpected JAR name/version")
@@ -36,7 +38,7 @@ def verify(directory="build/libs", version=None, commit=None):
         mixins = json.loads(archive.read("blindstone.mixins.json"))
         require(mixins["required"] and mixins["injectors"]["defaultRequire"] == 1, "Admission hook must be mandatory")
         require("PlayerListMixin" in mixins["mixins"], "Missing admission hook")
-        for hook in ["ConnectionMixin", "ChunkMapMixin", "TrackedEntityAccess", "TrackedEntityMixin", "LevelChunkMixin", "ServerCommonListenerAccess", "PlayerChunkSenderMixin", "HookReadinessMixin", "CommandSourceAccess"]:
+        for hook in ["MinecraftServerMixin", "MiningAcknowledgementMixin", "ConnectionMixin", "ChunkMapMixin", "LightEngineMixin", "PlayerTicketTrackerMixin", "DedicatedServerMixin", "ServerWaitAccess", "ChunkCacheAccess", "ChunkGeneratorMixin", "FlatLevelSourceMixin", "BlenderCacheAccess", "IOWorkerMixin", "SectionStorageMixin", "RegionFileAccess", "TrackedEntityAccess", "TrackedEntityMixin", "LevelChunkMixin", "ServerCommonListenerAccess", "PlayerChunkSenderMixin", "HookReadinessMixin", "CommandSourceAccess"]:
             require(hook in mixins["mixins"], f"Missing mandatory alpha hook: {hook}")
         for hook in mixins["mixins"]:
             bytecode = archive.read(mixins["package"].replace(".", "/") + "/" + hook + ".class")

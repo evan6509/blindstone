@@ -1,0 +1,15 @@
+name: Blindstone
+main: com.evanchubbuck.blindstone.plugin.BlindstonePlugin
+version: '${version}'
+api-version: '26.2'
+folia-supported: true
+description: Per-viewer line-of-sight filtering of nearby Overworld entities.
+commands:
+  blindstone:
+    description: Report the visibility policy or forget recent sightings
+    usage: /blindstone [status|reset]
+    permission: blindstone.admin
+permissions:
+  blindstone.admin:
+    description: Inspect the policy and reset recent sightings for all players
+    default: op

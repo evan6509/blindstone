@@ -3,6 +3,7 @@
 import hashlib
 import os
 from pathlib import Path
+from server_asset import FILENAME, server_assets
 import re
 import shutil
 import subprocess
@@ -58,11 +59,13 @@ def notes(version, commit, repository, jar, metadata, previous=None):
 
 def names(version):
     parse_version(version)
-    return {f'blindstone-{version}+mc{properties()["minecraft_version"]}.jar', 'CHANGELOG.md', 'SHA256SUMS'}
+    extra = {FILENAME} if os.environ.get("INCLUDE_SERVER_PLUGIN") == "true" else set()
+    return extra | {f'blindstone-{version}+mc{properties()["minecraft_version"]}.jar', 'CHANGELOG.md', 'SHA256SUMS'}
 
 
 def verify_assets(directory, version, commit):
     directory = Path(directory)
+    server_assets(directory)
     expected = names(version)
     require({p.name for p in directory.iterdir()} == expected, 'Unexpected release asset set')
     require(all(p.is_file() and not p.is_symlink() and p.stat().st_size > 0 for p in directory.iterdir()), 'Missing or empty release asset')
@@ -93,6 +96,12 @@ def package(directory, version, commit, repository, previous=None):
     shutil.copyfile(jar, directory / jar.name)
     (directory / 'CHANGELOG.md').write_text(notes(version, commit, repository, jar, metadata, previous))
     files = [directory / jar.name, directory / 'CHANGELOG.md']
+    if os.environ.get("INCLUDE_SERVER_PLUGIN") == "true":
+        source, = [p for p in Path("server-plugin/build/libs").glob("*.jar")
+                   if not p.name.endswith(("-sources.jar", "-javadoc.jar", "-plain.jar"))]
+        files.append(Path(shutil.copyfile(source, directory / FILENAME)))
+        with (directory / "CHANGELOG.md").open("a") as notes_file:
+            notes_file.write(f"\nStandalone server port: put `{FILENAME}` in `plugins/`.\n")
     (directory / 'SHA256SUMS').write_text(''.join(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n' for p in files))
     verify_assets(directory, version, commit)
 
