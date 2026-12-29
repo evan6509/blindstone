@@ -44,13 +44,21 @@ def main():
         pass_block = policy.split("PASSTHROUGH = Set.of(", 1)[-1].split(");", 1)[0] if policy else ""
         allowed = set(re.findall(r"\b(Clientbound\w+Packet)\.class", pass_block))
         handled = set(re.findall(r"instanceof (Clientbound\w+Packet)\b", policy))
-        transport = {"ClientboundDisconnectPacket", "ClientboundKeepAlivePacket", "ClientboundPingPacket",
-                     "ClientboundSystemChatPacket", "ClientboundPlayerChatPacket"}
+        mixin = policy_source.parent.parent / "mixin/ConnectionMixin.java"
+        gate = mixin.read_text().split("boolean transportSafe(", 1)[1].split("}", 1)[0]
+        transport = set(re.findall(r"instanceof (Clientbound\w+Packet)\b", gate))
+        protocols = archive.read("net/minecraft/network/protocol/game/GameProtocols.java").decode()
+        play = set(re.findall(r"\b(Clientbound\w+Packet)(?:\.\w+)?\.(?:GAMEPLAY_)?STREAM_CODEC\b", protocols))
+        play.update({"ClientboundBundlePacket", "ClientboundBundleDelimiterPacket"})
+        if not {"ClientboundPongResponsePacket", "ClientboundLevelChunkWithLightPacket"} <= play:
+            parser.error("Missing pinned PLAY codecs")
+        if play - references.keys():
+            parser.error(f"Uninventoried PLAY packets: {sorted(play - references.keys())}")
         unsupported = {"ClientboundStoreCookiePacket", "ClientboundShowDialogPacket", "ClientboundCookieRequestPacket"}
 
         def status(name):
             simple = name.rsplit("/", 1)[-1][:-5]
-            if not any(package in name for package in ("/game/", "/common/", "/cookie/")):
+            if simple not in play:
                 return "outside_play_boundary"
             if simple == "ClientboundBundleDelimiterPacket":
                 return "codec_generated_after_connection_hook_direct_send_rejected"
@@ -68,7 +76,7 @@ def main():
 
         result = {
             "minecraft": "26.3",
-            "method": "Lexical class references excluding imports; not a complete send-path audit.",
+            "method": "GameProtocols PLAY registrations and lexical class references excluding imports; not a complete send-path audit.",
             "normal_mode": "runnable private alpha; filtering requires mandatory transformed hooks and validated runtime configuration",
             "admission": "normal: runtime readiness gate; isolated development: denied",
             "coverage_note": "Static policy classification is not runtime observation or complete protection evidence.",

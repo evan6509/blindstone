@@ -1,3 +1,5 @@
+import java.security.MessageDigest
+
 plugins { id 'java' }
 
 group = 'com.evanchubbuck.blindstone.plugin'
@@ -18,8 +20,8 @@ repositories {
 }
 
 def platforms = [
-    Spigot262: 'org.spigotmc:spigot-api:26.2-R0.1-SNAPSHOT',
-    Spigot263: 'org.spigotmc:spigot-api:26.3-R0.1-SNAPSHOT',
+    Spigot262: 'org.spigotmc:spigot-api:26.2-R0.1-20260915.151451-13',
+    Spigot263: 'org.spigotmc:spigot-api:26.3-R0.1-20261208.093510-12',
     Paper262: 'io.papermc.paper:paper-api:26.2.build.135-stable',
     Paper263: 'io.papermc.paper:paper-api:26.3.build.278-stable',
     Purpur262: 'org.purpurmc.purpur:purpur-api:26.2.build.2633-stable',
@@ -27,6 +29,20 @@ def platforms = [
     Folia262: 'dev.folia:folia-api:26.2.build.7-beta',
     Folia263: 'dev.folia:folia-api:26.3.build.31-stable'
 ]
+
+// Gradle excludes changing modules from normal dependency verification.
+// Check the actual Spigot JARs on both compile and isolated test classpaths.
+def spigotHashes = [
+    '26.2': '8c7bd2071d8fb85afa1331b3aa240a8507a73b5f661fa7084edcd06a2d9725f8',
+    '26.3': '41f378819cdcac9cdb773d5573e6cac5f2ad4db93bdd14a4ba9f4575ac0cd4d5'
+]
+def checkSpigot = { files, version ->
+    def api = files.filter { it.name.startsWith("spigot-api-" + version + "-") }.singleFile
+    def digest = MessageDigest.getInstance("SHA-256").digest(api.bytes).encodeHex().toString()
+    if (digest != spigotHashes[version]) throw new GradleException("Unexpected Spigot API checksum for " + version)
+}
+tasks.named('compileJava') { doFirst { checkSpigot(classpath, '26.2') } }
+tasks.named('compileTestJava') { doFirst { checkSpigot(classpath, '26.2') } }
 
 sourceSets {
     regions { compileClasspath += main.output }
@@ -65,11 +81,14 @@ platforms.each { name, coordinate ->
     tasks.check { dependsOn suite }
 
     if (name.startsWith('Spigot')) {
+        def minecraft = name == 'Spigot262' ? '26.2' : '26.3'
+        suite.configure { doFirst { checkSpigot(classpath, minecraft) } }
         // Keep the JAR out of the parent loader. Spigot must define the plugin itself.
         def loader = tasks.register("load${name}", Test) {
             useJUnitPlatform()
             maxHeapSize = '192m'
             inputs.files(tasks.jar)
+            doFirst { checkSpigot(classpath, minecraft) }
             systemProperty 'pluginJar', tasks.jar.archiveFile.get().asFile.absolutePath
             testClassesDirs = sourceSets.test.output.classesDirs
             include '**/SpigotLoaderTest.class'

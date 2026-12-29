@@ -59,6 +59,9 @@ final class View {
         if (range < 8) range = 0;
 
         // Reserve part of the budget for rediscovery, even if the local list is crowded.
+        // Finish the bounded pass before reporting a target failure to the session's
+        // rate-limited logger. A failed release retains ownership for the next pass.
+        RuntimeException firstFailure = null;
         int reviews = Math.min(REVIEWS, hidden.size());
         for (int i = 0; i < reviews && !hidden.isEmpty(); i++) {
             if (revision != started || !current.getAsBoolean()) return;
@@ -69,21 +72,34 @@ final class View {
                 continue;
             }
             hidden.putLast(entry.getKey(), entry.getValue());
-            if (platform.owns(entity)) evaluate(entity, entry.getKey(), origin, range);
+            try {
+                if (platform.owns(entity)) evaluate(entity, entry.getKey(), origin, range);
+            } catch (RuntimeException failure) {
+                if (firstFailure == null) firstFailure = failure;
+            }
         }
-        if (range == 0 || revision != started || !current.getAsBoolean()) return;
+        if (revision != started || !current.getAsBoolean()) return;
+        if (range == 0) {
+            if (firstFailure != null) throw firstFailure;
+            return;
+        }
         List<Entity> nearby = viewer.getNearbyEntities(range, range, range);
         int count = Math.min(CANDIDATES, nearby.size());
         for (int i = 0; i < count; i++) {
             if (revision != started || !current.getAsBoolean()) return;
             if (cursor >= nearby.size()) cursor = 0;
             var entity = nearby.get(cursor++);
-            if (!candidate(entity) || !platform.owns(entity)) continue;
-            UUID id = entity.getUniqueId();
-            var previous = hidden.get(id);
-            if (previous != null && previous.get() == entity) continue;
-            evaluate(entity, id, origin, range);
+            try {
+                if (!candidate(entity) || !platform.owns(entity)) continue;
+                UUID id = entity.getUniqueId();
+                var previous = hidden.get(id);
+                if (previous != null && previous.get() == entity) continue;
+                evaluate(entity, id, origin, range);
+            } catch (RuntimeException failure) {
+                if (firstFailure == null) firstFailure = failure;
+            }
         }
+        if (firstFailure != null) throw firstFailure;
     }
 
     private static boolean candidate(Entity target) {

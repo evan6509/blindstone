@@ -1119,6 +1119,114 @@ public final class PlayableGameTests {
         helper.succeed();
     }
 
+    @GameTest
+    public void forgettingLampChunkRelightsOnlyThatViewer(GameTestHelper helper) throws Exception {
+        try (var settings = new Settings(helper,true); var terrain = new Terrain(helper.getLevel())) {
+            var seam = gallery(helper,terrain);
+            var lamp = seam.offset(1,1,0);
+            var beside = seam.offset(-1,1,0);
+            terrain.put(lamp,Blocks.GLOWSTONE.defaultBlockState());
+            var near = ChunkPos.containing(beside);
+            var far = ChunkPos.containing(lamp);
+            try (var a = new Viewer(helper,seam.west(3)); var b = new Viewer(helper,seam.west(3))) {
+                var viewers = List.of(a,b);
+                for (var viewer : viewers) {
+                    sendChunk(helper,viewer,near);
+                    sendChunk(helper,viewer,far);
+                }
+                settleBenchmark(helper,settings.runtime,viewers);
+                helper.assertTrue(lastLight(helper,a,near,beside)>=13 && lastLight(helper,b,near,beside)>=13,
+                        "Both viewers should discover the source");
+                a.connection.send(new net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket(far));
+                settleBenchmark(helper,settings.runtime,viewers);
+                helper.assertTrue(lastLight(helper,a,near,beside)==0 && lastLight(helper,b,near,beside)>=13,
+                        "A retained server chunk must lose only the forgetting viewer's halo");
+            }
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void publicTravelDoesNotAuthorizeLaterOrePlacement(GameTestHelper helper) throws Exception {
+        try (var settings = new Settings(helper); var terrain = new Terrain(helper.getLevel())) {
+            var feet = center(helper,160);
+            terrain.put(feet,Blocks.AIR.defaultBlockState());
+            try (var a = new Viewer(helper,feet); var b = new Viewer(helper,feet.east(6))) {
+                var viewers = List.of(a,b);
+                var chunk = ChunkPos.containing(feet);
+                for (var viewer : viewers) sendChunk(helper, viewer, chunk);
+                settleBenchmark(helper,settings.runtime,viewers);
+                helper.assertTrue(settings.runtime.inspect(a.player).contains("reserved mask bytes=0;"),
+                        "Walking through public air must not reserve private masks");
+                a.player.setPos(b.player.position());
+                settleBenchmark(helper,settings.runtime,viewers);
+                terrain.put(feet,Blocks.DIAMOND_ORE.defaultBlockState());
+                for (var viewer : viewers) {
+                    viewer.connection.send(new ClientboundBlockUpdatePacket(feet,Blocks.DIAMOND_ORE.defaultBlockState()));
+                    sendChunk(helper,viewer,chunk);
+                }
+                settleBenchmark(helper,settings.runtime,viewers);
+                for (var viewer : viewers) {
+                    helper.assertTrue(block(helper.getLevel(),last(viewer,chunk),feet).is(Blocks.STONE)
+                            && viewer.history.stream().noneMatch(o->o instanceof ClientboundBlockUpdatePacket update
+                                && update.getPos().equals(feet) && update.getBlockState().is(Blocks.DIAMOND_ORE)),
+                            "A public coordinate must not expose later protected content");
+                }
+            }
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void removedRoofDropsUndeliveredBodyKnowledge(GameTestHelper helper) throws Exception {
+        try (var settings = new Settings(helper); var terrain = new Terrain(helper.getLevel())) {
+            var feet = center(helper,160);
+            var roof = feet.above(3);
+            terrain.put(feet,Blocks.AIR.defaultBlockState());
+            terrain.put(roof,Blocks.STONE.defaultBlockState());
+            try (var viewer = new Viewer(helper,feet)) {
+                var chunk = ChunkPos.containing(feet);
+                sendChunk(helper,viewer,chunk);
+                helper.assertTrue(!settings.runtime.inspect(viewer.player).contains("reserved mask bytes=0;"),
+                        "Initial covered body must require private delivery");
+                terrain.put(roof,Blocks.AIR.defaultBlockState());
+                viewer.player.setPos(feet.getX()+6.5,feet.getY(),feet.getZ()+0.5);
+                // Recollect public safety before the still-unpublished first chunk is prepared.
+                sendChunk(helper,viewer,chunk);
+                helper.assertTrue(settings.runtime.inspect(viewer.player).contains("reserved mask bytes=0;"),
+                        "The removed roof must also release pending private safety");
+                terrain.put(feet,Blocks.DIAMOND_ORE.defaultBlockState());
+                settleBenchmark(helper,settings.runtime,List.of(viewer));
+                helper.assertTrue(!viewer.chunks().isEmpty() && viewer.chunks().stream().allMatch(packet->
+                        block(helper.getLevel(),packet,feet).is(Blocks.STONE)),
+                        "The former body location must not authorize a later ore");
+            }
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void settledStoneReplacementRevealsFormerLidSpace(GameTestHelper helper) throws Exception {
+        try (var settings = new Settings(helper,true); var terrain = new Terrain(helper.getLevel())) {
+            var base = center(helper,20).west(3);
+            for (int x=-1;x<=6;x++) for(int z=-1;z<=1;z++) for(int y=-1;y<=2;y++)
+                terrain.put(base.offset(x,y,z),(x<0||x>5||z!=0||y<0||y>1?Blocks.STONE:Blocks.AIR).defaultBlockState());
+            var chest = base.east(3);
+            var target = base.east(5).above();
+            terrain.put(chest,Blocks.CHEST.defaultBlockState());
+            try (var viewer = new Viewer(helper,base)) {
+                var chunk = ChunkPos.containing(target);
+                sendChunk(helper,viewer,chunk);
+                settleBenchmark(helper,settings.runtime,List.of(viewer));
+                helper.assertTrue(!visibleAir(helper,viewer,chunk,target), "The chest lid must occlude this tunnel");
+                terrain.put(chest,Blocks.STONE.defaultBlockState());
+                settleBenchmark(helper,settings.runtime,List.of(viewer));
+                helper.assertTrue(visibleAir(helper,viewer,chunk,target), "A stationary viewer must discover the newly open ray");
+            }
+        }
+        helper.succeed();
+    }
+
     /** Two adjoining chunks share one gallery. The far chunk is still queued when its lamp breaks,
      * but the near chunk has already been delivered with that lamp's light. */
     @GameTest

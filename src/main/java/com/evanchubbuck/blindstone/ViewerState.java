@@ -8,7 +8,7 @@ import java.util.Set;
 public final class ViewerState {
     public enum Phase { UNTRACKED, CONCEALED, REVEAL_QUEUED, REVEALED }
 
-    private final int maxChunks;
+    private int maxChunks;
     private final int minSection;
     private final int maxSection;
     private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<TrackedChunk> chunks = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
@@ -23,10 +23,16 @@ public final class ViewerState {
         this.maxSection = maxSection;
     }
 
+    /** Called on the owning thread after every session has passed reload validation. */
+    public void setMaxTrackedChunks(int limit) {
+        if (limit < 1 || limit > 4096 || limit < trackedCount()) throw new IllegalArgumentException("Invalid active viewer limit");
+        maxChunks = limit;
+    }
+
     /** Saturation refuses tracking; callers must defer safely or disconnect, never send real data. */
     public boolean track(long chunk) {
         if (chunks.containsKey(chunk)) return true;
-        if (chunks.size() == maxChunks) return false;
+        if (chunks.size() >= maxChunks) return false;
         chunks.put(chunk, new TrackedChunk());
         return true;
     }

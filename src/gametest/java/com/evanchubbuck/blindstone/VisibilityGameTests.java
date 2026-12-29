@@ -30,6 +30,43 @@ public final class VisibilityGameTests {
     private static final ConcealmentPolicy POLICY = new ConcealmentPolicy(-16, 16);
 
     @GameTest
+    public void bodyOnlySliceDoesNotConsumeSightCheckpoint(GameTestHelper helper) {
+        var open = GeometrySnapshot.capture(source(Map.of()),new BlockPos(-17,-16,-17),
+                new BlockPos(17,18,17),pos->true);
+        var job = VisibilityEvaluator.createJob(open,viewpoint(false),new ConcealmentPolicy(-32,64),16);
+        var first = job.stepRefresh(1,()->true);
+        check(helper,first.chunks().isEmpty(),"An existing body bit cannot consume the only near-field checkpoint");
+        var next = job.stepRefresh(16384,()->true);
+        check(helper,!job.done() && revealed(next,new BlockPos(4,1,0)),"Later clear sight must publish before rebasing");
+        helper.succeed();
+    }
+
+    @GameTest
+    public void movingThroughOpenCavernPublishesForwardSightBeforeRebase(GameTestHelper helper) {
+        var world = new HashMap<BlockPos,BlockState>();
+        for (int z = -17; z <= 17; z++) for (int x = -17; x <= 27; x++) {
+            world.put(new BlockPos(x,-1,z), Blocks.STONE.defaultBlockState());
+            world.put(new BlockPos(x,13,z), Blocks.STONE.defaultBlockState());
+        }
+        var policy = new ConcealmentPolicy(-32,64);
+        for (int x = 0; x <= 10; x += 2) {
+            var geometry = GeometrySnapshot.capture(source(world),new BlockPos(x-17,-16,-17),
+                    new BlockPos(x+17,18,17),pos->true);
+            var view = new VisibilityEvaluator.Viewpoint(new Vec3(x+0.5,1.62,0.5),
+                    new AABB(x+0.2,0,0.2,x+0.8,1.8,0.8),null,true);
+            var job = VisibilityEvaluator.createJob(geometry,view,policy,16,Map.of());
+            boolean forward = false, floor = false;
+            for (int tick = 0; tick < 8 && !job.done(); tick++) {
+                var slice = job.stepRefresh(65536, ()->true);
+                forward |= revealed(slice,new BlockPos(x+4,1,0));
+                floor |= revealed(slice,new BlockPos(x+3,-1,0));
+            }
+            check(helper,forward && floor,"Both air and floor must publish before moving two blocks at X=" + x);
+        }
+        helper.succeed();
+    }
+
+    @GameTest
     public void sealedRoomPrunesDisconnectedDefaultRangeCandidates(GameTestHelper helper) {
         var world=new HashMap<BlockPos,BlockState>();
         for(int y=-2;y<=4;y++)for(int z=-4;z<=4;z++)for(int x=-4;x<=4;x++)
@@ -61,11 +98,11 @@ public final class VisibilityGameTests {
         var slice=bounded.stepRefresh(65536,()->true);
         check(helper,slice.rayWork()<=16384,"Runtime refresh must cap even a live deadline at 16384 ray operations: "+slice.rayWork());
         check(helper,!bounded.done(),"Open-volume refresh must retain unfinished work");
-        check(helper,slice.chunks().isEmpty(),"Incomplete runtime slices must defer immutable mask snapshots");
+        check(helper,revealed(slice,new BlockPos(3,1,0)),"A moving viewer must receive completed nearby rays before rebasing");
         while(!bounded.done()) {
             slice=bounded.stepRefresh(65536,()->true);
             check(helper,slice.rayWork()<=16384,"Every resumed refresh must retain its ray slice bound");
-            check(helper,bounded.done() || slice.chunks().isEmpty(),"Every incomplete runtime slice defers mask snapshots");
+            check(helper,bounded.done() || slice.chunks().isEmpty(),"Additional incomplete slices coalesce until completion");
         }
         var expired=paused.step(32768,65536,()->false);
         check(helper,expired.rayWork()==0 && !paused.done(),"Expired visibility step must yield before ray work: "+expired.rayWork());

@@ -175,14 +175,12 @@ public final class PacketFilterGameTests {
         // negative altitudes, steep drops, detached chunks and unavailable seams.
         for (int flags = 0; flags < 32; flags++) {
             int[][] tiles = new int[9][];
-            for (int tile : new int[]{1, 3, 4, 5, 7}) {
-                if (tile != 4 && (flags & (1 << (tile / 2))) == 0) continue;
+            for (int tile = 0; tile < 9; tile++) {
+                if (tile % 2 != 0 && (flags & (1 << (tile / 2))) == 0) continue;
                 tiles[tile] = random.ints(256, -64, 320).toArray();
             }
             int missing = flags < 16 ? 319 : Integer.MIN_VALUE;
             int[] actual = TerrainBoundary.closeHeights(tiles, missing);
-            int[] dilated = new int[256];
-            for (int i = 0; i < 256; i++) dilated[i] = directWindow(tiles[4], i, true);
             for (int i = 0; i < 256; i++) {
                 int horizon = Integer.MAX_VALUE;
                 for (Direction direction : Direction.Plane.HORIZONTAL) {
@@ -195,20 +193,43 @@ public final class PacketFilterGameTests {
                     }
                     horizon = Math.min(horizon, top);
                 }
-                int expected = Math.max(directWindow(dilated, i, false), horizon);
+                int expected = Math.max(directClosing(tiles, i, missing), horizon);
                 helper.assertTrue(actual[i] == expected, "Terrain horizon mismatch at column " + i + " flags " + flags);
             }
         }
         helper.succeed();
     }
 
-    private static int directWindow(int[] heights, int index, boolean maximum) {
-        int value = heights[index];
+    private static int directClosing(int[][] tiles, int index, int missing) {
+        int low = Integer.MAX_VALUE;
         for (int dz = -2; dz <= 2; dz++) for (int dx = -2; dx <= 2; dx++) {
-            int next = heights[16 * Math.clamp((index >> 4) + dz, 0, 15) + Math.clamp((index & 15) + dx, 0, 15)];
-            value = maximum ? Math.max(value, next) : Math.min(value, next);
+            int high = Integer.MIN_VALUE;
+            for (int v = -2; v <= 2; v++) for (int u = -2; u <= 2; u++) {
+                int x = (index & 15) + dx + u, z = (index >> 4) + dz + v;
+                var tile = tiles[4 + (z >> 4) * 3 + (x >> 4)];
+                high = Math.max(high, tile == null ? missing : tile[(z & 15) * 16 + (x & 15)]);
+            }
+            low = Math.min(low, high);
         }
-        return value;
+        return low;
+    }
+
+    @GameTest
+    public void translatingValleysAcrossSeamsPreservesEveryColumn(GameTestHelper helper) {
+        for (boolean alongX : new boolean[]{true, false}) for (int width : new int[]{3, 4, 5, 8}) {
+            for (int start = 1 - width; start < 16; start++) {
+                int[][] tiles = new int[9][256];
+                for (int t = 0; t < 9; t++) for (int i = 0; i < 256; i++) {
+                    int pos = alongX ? (t % 3 - 1) * 16 + (i & 15) : (t / 3 - 1) * 16 + (i >> 4);
+                    tiles[t][i] = pos >= start && pos < start + width ? 80 : 120;
+                }
+                var heights = TerrainBoundary.closeHeights(tiles, 319);
+                for (int i = 0; i < 256; i++)
+                    helper.assertTrue(heights[i] == (width <= 4 ? 120 : tiles[4][i]),
+                            "Closing changed with seam offset " + start + " width " + width + " at " + i);
+            }
+        }
+        helper.succeed();
     }
 
     @GameTest
@@ -911,7 +932,7 @@ public final class PacketFilterGameTests {
     public void visibleTypedParticlesAndExplosionEffectsRemainFunctional(GameTestHelper helper) {
         var center = new BlockPos(2, 20, 3);
         Set<BlockPos> visible = new HashSet<>();
-        for (int y = 19; y <= 21; y++) for (int z = 2; z <= 4; z++) for (int x = 1; x <= 3; x++) visible.add(new BlockPos(x, y, z));
+        for (int y = 17; y <= 23; y++) for (int z = 0; z <= 6; z++) for (int x = -1; x <= 5; x++) visible.add(new BlockPos(x, y, z));
         var context = new TestContext(helper.getLevel(), visible);
         var block = new BlockParticleOption(ParticleTypes.BLOCK, Blocks.STONE.defaultBlockState());
         var typed = new ClientboundLevelParticlesPacket(block, false, false, 2, 20, 3, 0, 0, 0, 0, 1);

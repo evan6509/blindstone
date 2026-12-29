@@ -101,7 +101,7 @@ def package(directory, version, commit, repository, previous=None):
                    if not p.name.endswith(("-sources.jar", "-javadoc.jar", "-plain.jar"))]
         files.append(Path(shutil.copyfile(source, directory / FILENAME)))
         with (directory / "CHANGELOG.md").open("a") as notes_file:
-            notes_file.write(f"\nStandalone server port: put `{FILENAME}` in `plugins/`.\n")
+            notes_file.write(f"\nInstall `{FILENAME}` in `plugins/` on Spigot, Paper, Purpur or Folia 26.2 or 26.3. This standalone plugin controls entity visibility only. Terrain and ore concealment require the Fabric mod.\n")
     (directory / 'SHA256SUMS').write_text(''.join(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n' for p in files))
     verify_assets(directory, version, commit)
 

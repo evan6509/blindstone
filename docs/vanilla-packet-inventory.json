@@ -1,6 +1,6 @@
 {
   "minecraft": "26.3",
-  "method": "Lexical class references excluding imports; not a complete send-path audit.",
+  "method": "GameProtocols PLAY registrations and lexical class references excluding imports; not a complete send-path audit.",
   "normal_mode": "runnable private alpha; filtering requires mandatory transformed hooks and validated runtime configuration",
   "admission": "normal: runtime readiness gate; isolated development: denied",
   "coverage_note": "Static policy classification is not runtime observation or complete protection evidence.",
@@ -1597,7 +1597,7 @@
     },
     {
       "class": "net.minecraft.network.protocol.ping.ClientboundPongResponsePacket",
-      "runtime_status": "outside_play_boundary",
+      "runtime_status": "intentionally_allowed_transport_or_player_chat",
       "referenced_by": [
         "net/minecraft/network/protocol/game/GameProtocols.java",
         "net/minecraft/network/protocol/ping/ClientPongPacketListener.java",

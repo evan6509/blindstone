@@ -98,12 +98,12 @@ with the following individual APIs, using Temurin 25.0.3+9 and Gradle 9.6.1.
 
 | Platform | Minecraft 26.2 | Minecraft 26.3 |
 | --- | --- | --- |
-| Spigot | 26.2-R0.1-SNAPSHOT | 26.3-R0.1-SNAPSHOT |
+| Spigot | 26.2-R0.1-20260915.151451-13 | 26.3-R0.1-20261208.093510-12 |
 | Paper | 26.2.build.135-stable | 26.3.build.278-stable |
 | Purpur | 26.2.build.2633-stable | 26.3.build.2662-stable |
 | Folia | 26.2.build.7-beta | 26.3.build.31-stable |
 
-The Spigot snapshot API JARs used for these tests had the following SHA-256 digests.
+The build pins timestamped Spigot snapshots and checks their SHA-256 digests before compilation and tests.
 
 - 26.2 — `8c7bd2071d8fb85afa1331b3aa240a8507a73b5f661fa7084edcd06a2d9725f8`
 - 26.3 — `41f378819cdcac9cdb773d5573e6cac5f2ad4db93bdd14a4ba9f4575ac0cd4d5`

@@ -4,6 +4,8 @@ import com.evanchubbuck.blindstone.ChunkFilter;
 import com.evanchubbuck.blindstone.ConcealmentPolicy;
 import com.evanchubbuck.blindstone.SectionVisibility;
 import com.evanchubbuck.blindstone.ViewerState;
+import com.evanchubbuck.blindstone.TerrainBoundary;
+import com.evanchubbuck.blindstone.visibility.GeometrySnapshot;
 import com.evanchubbuck.blindstone.config.BlindstoneConfig;
 import com.evanchubbuck.blindstone.config.ConfigManager;
 import com.evanchubbuck.blindstone.diagnostics.BlindstoneDiagnostics;
@@ -97,9 +99,10 @@ public final class BlindstoneRuntime {
         checkThread();
         var old=viewers.get(player.getUUID());
         if(old!=null&&old.player==player&&old.level==player.level()) return old;
-        Set<Long> retained=old!=null&&old.level==player.level()?old.state.trackedChunks():Set.of();
-        Set<Long> client=old!=null&&old.level==player.level()?Set.copyOf(old.clientChunks):Set.of();
-        Set<Integer> known=old!=null&&old.level==player.level()?Set.copyOf(old.announced):Set.of();
+        boolean sameClient = old != null && old.listener != null && old.listener == player.connection && old.level == player.level();
+        Set<Long> retained=sameClient?old.state.trackedChunks():Set.of();
+        Set<Long> client=sameClient?Set.copyOf(old.clientChunks):Set.of();
+        Set<Integer> known=sameClient?Set.copyOf(old.announced):Set.of();
         if(old!=null) { old.clearLighting(); viewers.remove(player.getUUID()); }
         var config=configuration.current();
         if(viewers.size()>=config.settings().budgets().maxViewers()) throw new IllegalStateException("Blindstone viewer budget exhausted");
@@ -108,9 +111,13 @@ public final class BlindstoneRuntime {
         created.lastSafeDelivery=tick;
         retained.forEach(created.state::track);
         created.clientChunks.addAll(client);
+        // Vanilla has already dequeued initial chunks from its sender. After a
+        // same-level respawn, their cancelled frames need replacement deliveries.
+        created.recoveryChunks.addAll(retained);
+        created.recoveryChunks.removeAll(client);
         created.announced.addAll(known);
         viewers.put(player.getUUID(),created);
-        retained.forEach(key->queueChunk(created,key));
+        requeueTracked(created,retained);
         return created;
     }
 
@@ -129,6 +136,7 @@ public final class BlindstoneRuntime {
         if(s.trustedPacket==packet) return false;
         if(packet instanceof ClientboundChunkBatchStartPacket) {
             if(s.openBatch!=null) throw new IllegalStateException("Nested vanilla chunk batch");
+            checkFrameCapacity(s);
             s.openBatch=new Batch(true,tick);
             s.openBatch.frames.add(new Frame(packet,callback,flush));
             return true;
@@ -136,11 +144,13 @@ public final class BlindstoneRuntime {
         if(packet instanceof ClientboundChunkBatchFinishedPacket finish) {
             if(s.openBatch==null) throw new IllegalStateException("Chunk batch finish without start");
             if(finish.batchSize()!=s.openBatch.chunkCount) throw new IllegalStateException("Chunk batch count mismatch");
+            checkFrameCapacity(s);
             s.openBatch.frames.add(new Frame(packet,callback,flush));
             s.batches.add(s.openBatch); s.openBatch=null;
             return true;
         }
         if(packet instanceof ClientboundLevelChunkWithLightPacket chunk) {
+            checkFrameCapacity(s);
             long key=ChunkPos.pack(chunk.x(),chunk.z());
             track(s,key);
             // Include the accepted destination body before its very first chunk is frozen for light.
@@ -148,41 +158,81 @@ public final class BlindstoneRuntime {
             queueChunk(s,key);
             if(s.openBatch!=null) { s.openBatch.frames.add(new Frame(packet,callback,flush)); s.openBatch.chunkCount++; }
             else { var batch=new Batch(false,tick); batch.frames.add(new Frame(packet,callback,flush)); batch.chunkCount=1; s.batches.add(batch); }
-            checkQueues(s);
             return true;
         }
         if(packet instanceof ClientboundLightUpdatePacket update) {
-            // Engine light below the safe public boundary is never copied. Authorized geometry changes
-            // already invalidate filtered light; only safe upper-boundary engine changes add work here.
-            int firstSafe=(s.policy.exteriorMinY()+16-s.level.getMinY())/16+1;
-            var data=update.lightData();
-            if(data.skyYMask().nextSetBit(firstSafe)>=0||data.blockYMask().nextSetBit(firstSafe)>=0
-                    ||data.emptySkyYMask().nextSetBit(firstSafe)>=0||data.emptyBlockYMask().nextSetBit(firstSafe)>=0)
-                refreshLight(s,new ChunkPos(update.x(),update.z()));
+            coalesceLight(s,update);
             if(flush) connection(player).flushChannel();
             complete(s,callback,null);
             return true;
         }
-        if(packet instanceof ClientboundBundlePacket bundle && containsChunk(bundle)) {
-            var batch=new Batch(false,tick);
-            batch.frames.add(new Frame(packet,callback,flush));
-            collectChunkKeys(packet).forEach(key->track(s,key));
+        if(packet instanceof ClientboundBundlePacket bundle) {
+            var keys=collectChunkKeys(bundle);
+            if(keys.isEmpty()) return false;
+            checkFrameCapacity(s);
+            var limits=configuration.current().settings().budgets();
+            if(keys.size()>Math.min(limits.maxQueuedChunksPerViewer(),limits.maxGlobalQueuedChunks()))
+                throw new IllegalStateException("Atomic chunk bundle exceeds preparation capacity");
+            var batch=new Batch(false,tick,keys);
+            // Validate the entire bundle before changing any session state.
+            validateDeferred(bundle,false);
+            acceptBundle(s,bundle);
             collectSafety(s,false);
-            collectChunkKeys(packet).forEach(key->queueChunk(s,key));
-            s.batches.add(batch);checkQueues(s);return true;
+            batch.frames.add(new Frame(packet,callback,flush));
+            s.batches.add(batch);
+            return true;
         }
         return false;
     }
-    private static boolean containsChunk(Packet<?> packet) { return !collectChunkKeys(packet).isEmpty(); }
+
+    private void coalesceLight(Session s,ClientboundLightUpdatePacket update) {
+        // Engine light below the safe public boundary is never copied. Authorized geometry changes
+        // already invalidate filtered light; only safe upper-boundary engine changes add work here.
+        int firstSafe=s.engineLight ? 0 : (s.policy.exteriorMinY()+16-s.level.getMinY())/16+1;
+        var data=update.lightData();
+        if(data.skyYMask().nextSetBit(firstSafe)>=0||data.blockYMask().nextSetBit(firstSafe)>=0
+                ||data.emptySkyYMask().nextSetBit(firstSafe)>=0||data.emptyBlockYMask().nextSetBit(firstSafe)>=0)
+            refreshLight(s,new ChunkPos(update.x(),update.z()));
+    }
+
+    private static boolean validateDeferred(Packet<?> packet,boolean seenPayload) {
+        if(packet instanceof ClientboundBundlePacket bundle) {
+            for(var child:bundle.subPackets()) seenPayload=validateDeferred(child,seenPayload);
+            return seenPayload;
+        }
+        // These controls must never be overtaken by a later standalone correction
+        // or protocol change while this bundle waits for filtered chunk light.
+        if(packet instanceof ClientboundPlayerPositionPacket || packet instanceof ClientboundRespawnPacket
+                || packet instanceof ClientboundStartConfigurationPacket)
+            throw new IllegalStateException("Cannot defer a player or protocol transition with chunk data");
+        if(packet instanceof ClientboundForgetLevelChunkPacket) {
+            if(seenPayload) throw new IllegalStateException("Chunk forget inside deferred world data");
+            return false;
+        }
+        if(packet instanceof ClientboundChunkBatchStartPacket || packet instanceof ClientboundChunkBatchFinishedPacket)
+            throw new IllegalStateException("Vanilla batch framing inside a bundle");
+        return seenPayload || !(packet instanceof ClientboundLightUpdatePacket);
+    }
+    private void acceptBundle(Session s,Packet<?> packet) {
+        if(packet instanceof ClientboundBundlePacket bundle) {
+            for(var child:bundle.subPackets()) acceptBundle(s,child);
+        } else if(packet instanceof ClientboundLevelChunkWithLightPacket chunk) {
+            track(s,ChunkPos.pack(chunk.x(),chunk.z()));
+        } else bookkeeping(s,packet);
+    }
+
     private static Set<Long> collectChunkKeys(Packet<?> packet) {
         Set<Long> keys=new HashSet<>();
         if(packet instanceof ClientboundLevelChunkWithLightPacket chunk) keys.add(ChunkPos.pack(chunk.x(),chunk.z()));
         else if(packet instanceof ClientboundBundlePacket bundle) for(var p:bundle.subPackets()) keys.addAll(collectChunkKeys(p));
         return keys;
     }
-    private void checkQueues(Session s) {
+    private void checkFrameCapacity(Session s) {
         int count=s.batches.stream().mapToInt(b->b.frames.size()).sum()+(s.openBatch==null?0:s.openBatch.frames.size());
-        if(count>configuration.current().settings().budgets().maxQueuedChunksPerViewer()+32)
+        // A vanilla batch can contain up to 64 chunks even with one preparation slot.
+        int limit=configuration.current().settings().budgets().maxQueuedChunksPerViewer()+32;
+        if(s.openBatch!=null) limit=Math.max(limit,66);
+        if(count>=limit)
             throw new IllegalStateException("Blindstone deferred delivery queue exhausted");
     }
     public boolean chunkBacklogged(ServerPlayer player) {
@@ -196,16 +246,9 @@ public final class BlindstoneRuntime {
         if(failed) throw new IllegalStateException("Blindstone is unavailable");
         var s=session(player);
         if(s.trustedPacket==packet) return packet;
-        if (packet instanceof ClientboundPlayerPositionPacket) reset(s, true);
-        if (packet instanceof ClientboundRespawnPacket || packet instanceof ClientboundStartConfigurationPacket) reset(s, false);
-        if(packet instanceof ClientboundForgetLevelChunkPacket forget) forget(s,forget.pos().pack());
-        if(packet instanceof ClientboundBlockEntityDataPacket entity) {
-            var pending=s.pending.get(ChunkPos.pack(entity.getPos()));
-            if(pending!=null) pending.prepared=null;
-        }
         long start=System.nanoTime();
         try {
-            var safe=PacketFilter.filter(packet,new Context(s,null));
+            var safe=filterFrame(s,packet,null);
             diagnostics.hookLoaded(BlindstoneDiagnostics.PacketPath.DIRECT_CONNECTION);
             diagnostics.observed(BlindstoneDiagnostics.PacketPath.DIRECT_CONNECTION,safe!=packet);
             diagnostics.enforcement(BlindstoneDiagnostics.PacketPath.DIRECT_CONNECTION,true);
@@ -218,6 +261,19 @@ public final class BlindstoneRuntime {
             if(!publishing) packetWorkNanos+=cost;
         }
     }
+    private void bookkeeping(Session s,Packet<?> packet) {
+        if (packet instanceof ClientboundPlayerPositionPacket) reset(s, true);
+        if (packet instanceof ClientboundRespawnPacket || packet instanceof ClientboundStartConfigurationPacket) reset(s, false);
+        if(packet instanceof ClientboundForgetLevelChunkPacket forget) forget(s,forget.pos().pack());
+        if(packet instanceof ClientboundBlockEntityDataPacket entity) {
+            var pending=s.pending.get(ChunkPos.pack(entity.getPos()));
+            if(pending!=null) pending.prepared=null;
+        }
+        if(packet instanceof ClientboundLightUpdatePacket light) coalesceLight(s,light);
+        if(packet instanceof ClientboundChunkBatchStartPacket || packet instanceof ClientboundChunkBatchFinishedPacket)
+            throw new IllegalStateException("Vanilla batch framing inside a bundle");
+    }
+
     private long reservedMaskBytes() {
         long bytes = 0;
         for (var viewer : viewers.values()) bytes += viewer.maskBytesPerChunk() * viewer.maskReservations.size();
@@ -248,11 +304,15 @@ public final class BlindstoneRuntime {
     private void queueChunk(Session s,long key) {
         if(s.state.phase(key)==ViewerState.Phase.UNTRACKED) return;
         if(s.pending.containsKey(key)) return;
-        if (!hasQueueSpace(s)) {
+        var head=s.batches.peek();
+        if ((head!=null && !head.atomicKeys.isEmpty()) || !hasQueueSpace(s)) {
             // At most one key per tracked chunk. Never retain stale masks or jobs while waiting.
             if (s.deferred.add(key)) diagnostics.increment(BlindstoneDiagnostics.Counter.OVERLOADS);
             return;
         }
+        prepareChunk(s,key);
+    }
+    private void prepareChunk(Session s,long key) {
         s.deferred.remove(key);
         Map<Integer,SectionVisibility> target=view(s,key,overdue(s,key));
         if (com.evanchubbuck.blindstone.diagnostics.WorkMetrics.enabled) com.evanchubbuck.blindstone.diagnostics.WorkMetrics.queued++;
@@ -271,22 +331,73 @@ public final class BlindstoneRuntime {
     private boolean hasQueueSpace(Session s) {
         var budgets = configuration.current().settings().budgets();
         if (s.pending.size() >= budgets.maxQueuedChunksPerViewer()) return false;
+        return queuedChunks() < budgets.maxGlobalQueuedChunks();
+    }
+    private int queuedChunks() {
         int queued = 0;
         for (var viewer : viewers.values()) queued += viewer.pending.size();
-        return queued < budgets.maxGlobalQueuedChunks();
+        return queued;
     }
 
     private void retryDeferred(Session s) {
         if (!s.batches.isEmpty() && tick - s.batches.peek().tick > 200)
             throw new IllegalStateException("Protected chunk batch stalled for over 200 ticks");
-        // Vanilla cannot acknowledge a partially sent batch. Prioritize its missing members.
-        if (s.deferred.isEmpty()) return;
-        if (!s.batches.isEmpty()) {
-            for (var frame : s.batches.peek().frames) for (long key : collectChunkKeys(frame.packet)) {
-                if (!s.pending.containsKey(key)) queueChunk(s, key);
+        requeueBatches(s);
+        var head=s.batches.peek();
+        if(head!=null && !head.atomicKeys.isEmpty()) return;
+        while (!s.deferred.isEmpty() && hasQueueSpace(s)) queueChunk(s, s.deferred.getFirst());
+    }
+
+    private void requeueBatches(Session s) {
+        var head=s.batches.peek();
+        if(head==null) return;
+        if(!head.atomicKeys.isEmpty()) {
+            reserveBundle(s,head.atomicKeys);
+            return;
+        }
+        // Later frames and resends yield to the first streamable prefix of a vanilla batch.
+        var budgets=configuration.current().settings().budgets();
+        int capacity=Math.min(budgets.maxQueuedChunksPerViewer(),budgets.maxGlobalQueuedChunks()-queuedChunks()+s.pending.size());
+        if(capacity==0) return;
+        var first=new LinkedHashSet<Long>();
+        for(var frame:head.frames) {
+            if(frame.packet instanceof ClientboundLevelChunkWithLightPacket chunk) {
+                long key=ChunkPos.pack(chunk.x(),chunk.z());
+                if(s.state.phase(key)!=ViewerState.Phase.UNTRACKED) first.add(key);
+                if(first.size()==capacity) break;
             }
         }
-        while (!s.deferred.isEmpty() && hasQueueSpace(s)) queueChunk(s, s.deferred.getFirst());
+        if(first.stream().anyMatch(key->!s.pending.containsKey(key))) {
+            for(long key:List.copyOf(s.pending.keySet())) if(!first.contains(key)) deferPending(s,key);
+            first.forEach(key->queueChunk(s,key));
+        }
+    }
+    private void reserveBundle(Session s,Set<Long> keys) {
+        var required=new LinkedHashSet<Long>();
+        var missing=new ArrayList<Long>();
+        for(long key:keys) {
+            if(s.state.phase(key)==ViewerState.Phase.UNTRACKED) continue;
+            required.add(key);
+            if(!s.pending.containsKey(key)) missing.add(key);
+        }
+        if(missing.isEmpty()) return;
+
+        var budgets=configuration.current().settings().budgets();
+        if(s.pending.size()+missing.size()>budgets.maxQueuedChunksPerViewer()
+                ||queuedChunks()+missing.size()>budgets.maxGlobalQueuedChunks()) {
+            for(long key:List.copyOf(s.pending.keySet())) if(!required.contains(key)) deferPending(s,key);
+        }
+        if(queuedChunks()+missing.size()>budgets.maxGlobalQueuedChunks()) {
+            // Holding a partial bundle can prevent other viewers from reserving theirs.
+            for(long key:List.copyOf(s.pending.keySet())) deferPending(s,key);
+            return;
+        }
+        for(long key:missing) prepareChunk(s,key);
+    }
+    private void deferPending(Session s,long key) {
+        s.pending.remove(key);
+        s.lights.forget(ChunkPos.unpack(key));
+        s.deferred.add(key);
     }
 
     private void forget(Session s,long key) {
@@ -298,8 +409,28 @@ public final class BlindstoneRuntime {
         if(s.bodySafety.containsKey(key)) {
             var body=new HashMap<>(s.bodySafety);body.remove(key);s.bodySafety=body;
         }
+        s.recoveryChunks.remove(key);
         s.state.untrack(key);s.lightContexts.remove(key);s.clientChunks.remove(key);s.pending.remove(key);s.desired.remove(key);
-        if(s.lights!=null) s.lights.forget(ChunkPos.unpack(key));
+        if(s.lights!=null) {
+            var forgotten=ChunkPos.unpack(key);
+            s.lights.forget(forgotten);
+            // Another viewer can keep the source loaded indefinitely. Revoke this
+            // viewer's frozen halo even when no block or chunk callback will follow.
+            if(!s.engineLight) for(int z=forgotten.z()-1;z<=forgotten.z()+1;z++) {
+                for(int x=forgotten.x()-1;x<=forgotten.x()+1;x++) {
+                    long neighbor=ChunkPos.pack(x,z);
+                    if(neighbor==key || s.state.phase(neighbor)==ViewerState.Phase.UNTRACKED) continue;
+                    var delivered=s.lightContexts.get(neighbor);
+                    var pending=s.pending.get(neighbor);
+                    if((delivered!=null && !delivered.masks(forgotten).isEmpty())
+                            || (pending!=null && pending.context!=null && !pending.context.masks(forgotten).isEmpty())) {
+                        s.lightContexts.remove(neighbor);
+                        s.publicChunks.remove(neighbor);
+                        restart(s,neighbor);
+                    }
+                }
+            }
+        }
         s.job=null;s.dirty=true;s.safetyResult=null;s.lastCollectedSafety=null;
     }
 
@@ -472,11 +603,15 @@ public final class BlindstoneRuntime {
             }
             s.lastCollectedSafety=input;s.safetyPublished=publish;
             // Keep every accepted cell of a chunk until its first delivery, however far the body moves.
-            var body=new HashMap<>(result.chunks());
+            var body=new HashMap<Long,Map<Integer,SectionVisibility>>();
+            result.chunks().forEach((key,masks)->{
+                if(s.state.phase(key)==ViewerState.Phase.UNTRACKED) return;
+                var needed=privateMasks(s,key,masks,false);
+                if(!needed.isEmpty()) body.put(key,needed);
+            });
             s.bodySafety.forEach((key,masks)->{if(!s.clientChunks.contains(key)&&s.state.phase(key)!=ViewerState.Phase.UNTRACKED) body.merge(key,masks,BlindstoneRuntime::union);});
             s.bodySafety=body;
-            result.chunks().forEach((key,masks)-> {
-                if(s.state.phase(key)==ViewerState.Phase.UNTRACKED)return;
+            body.forEach((key,masks)-> {
                 desire(s, key, masks);
                 if (publish && s.clientChunks.contains(key)) publishImmediate(s,key,masks);
                 else if (!s.clientChunks.contains(key)) {
@@ -597,11 +732,11 @@ public final class BlindstoneRuntime {
                     com.evanchubbuck.blindstone.diagnostics.WorkMetrics.sightStepNanos+=System.nanoTime()-stepStart;
                 }
                 rayWorkRemaining-=sight.rayWork();s.rayWorkUsed+=sight.rayWork();
-                if(s.job.done()) {
+                if(!sight.chunks().isEmpty()) {
                     recordEvidence(s,s.job.reach());
                     sight.chunks().forEach((key,masks)->{
                     if(s.state.phase(key)!=ViewerState.Phase.UNTRACKED) {
-                        var allowed = exteriorEyes ? oreMasks(s, key, masks) : masks;
+                        var allowed = privateMasks(s, key, masks, exteriorEyes);
                         if(allowed.isEmpty())return;
                         desire(s, key, allowed);
                         // Traced against this tick's geometry, so it is valid to send right now.
@@ -615,11 +750,12 @@ public final class BlindstoneRuntime {
         } finally {long cost=System.nanoTime()-start;workSpentNanos+=cost;diagnostics.timing(BlindstoneDiagnostics.Timing.GEOMETRY,cost);}
     }
     /** Unsent sight stays valid until an edit touches a cell its rays could visit. */
-    private static void recordEvidence(Session s,com.evanchubbuck.blindstone.visibility.GeometrySnapshot.Reach reach) {
+    private static void recordEvidence(Session s,GeometrySnapshot.Reach reach) {
         if(s.desired.entrySet().stream().noneMatch(e->addsKnowledge(s.state,e.getKey(),e.getValue()))) {
             s.sightEvidence.clear();s.unprovenSight=false;
         }
         // Past the bound, treat every nearby edit as relevant until the queue drains.
+        if(s.sightEvidence.contains(reach)) return;
         if(s.sightEvidence.size()<8) s.sightEvidence.add(reach);
         else s.unprovenSight=true;
     }
@@ -636,16 +772,23 @@ public final class BlindstoneRuntime {
         return false;
     }
 
-    private Map<Integer,SectionVisibility> oreMasks(Session s,long key,Map<Integer,SectionVisibility> masks) {
+    /** Public exterior is already present on the client. Remembering it privately
+     * would authorize unrelated future ore placements at the same coordinates. */
+    private Map<Integer,SectionVisibility> privateMasks(Session s,long key,Map<Integer,SectionVisibility> masks,boolean oreOnly) {
         var chunk = s.level.getChunkSource().getChunkNow(ChunkPos.getX(key),ChunkPos.getZ(key));
         if(chunk == null) return Map.of();
         var result = new HashMap<Integer,SectionVisibility>();
         masks.forEach((sectionY, mask) -> {
+            if(!oreOnly && s.policy.terrainEnabled() && sectionY*16+15 < s.policy.exteriorMinY()) {
+                result.put(sectionY,mask);
+                return;
+            }
             var bits = new java.util.BitSet();
             var section = chunk.getSection(chunk.getSectionIndex(sectionY * 16));
             for(int index=mask.nextRevealedIndex(0); index>=0; index=mask.nextRevealedIndex(index+1)) {
                 int x=index&15,z=(index>>4)&15,y=index>>8;
-                if(s.policy.ores().hides(section.getBlockState(x,y,z),sectionY*16+y)) bits.set(index);
+                if(oreOnly ? s.policy.ores().hides(section.getBlockState(x,y,z),sectionY*16+y)
+                        : s.policy.protects(chunk,x,sectionY*16+y,z)) bits.set(index);
             }
             if(!bits.isEmpty()) result.put(sectionY,SectionVisibility.from(bits));
         });
@@ -667,7 +810,7 @@ public final class BlindstoneRuntime {
         long left = workLimit() - workSpentNanos - packetWorkNanos - (System.nanoTime() - start);
         if (left > 0 && s.lights.pendingCount() != 0) s.lights.step(2_000_000, Math.min(left, 5_000_000));
         for(var pending:priorities) {
-            if(pending.prepared!=null||!hasWorkBudget(start)) continue;
+            if(s.pending.get(pending.key)!=pending || pending.prepared!=null||!hasWorkBudget(start)) continue;
             var light=s.engineLight ? engineLight(s, ChunkPos.unpack(pending.key))
                     : pending.preservedLight!=null?pending.preservedLight:s.lights.getReady(ChunkPos.unpack(pending.key),pending.generation);
             if(light==null) continue;
@@ -712,14 +855,20 @@ public final class BlindstoneRuntime {
         try {
         while(!s.batches.isEmpty() && hasWorkBudget(started)) {
             var batch=s.batches.peek();
-            if(!ready(s,batch)) break;
-            sendBatch(s,batch);s.batches.remove();
+            int ready=readyFrames(s,batch);
+            if(ready==0) break;
+            sendBatch(s,batch,ready);
+            if(!batch.frames.isEmpty()) break;
+            s.batches.remove();
         }
         if (s.pending.isEmpty() || !hasWorkBudget(started)) return;
         // Coalesced resends update heightmaps, blocks, block entities and light in one vanilla packet.
         Set<Long> held=new HashSet<>();
         for(var batch:s.batches) for(var frame:batch.frames) held.addAll(collectChunkKeys(frame.packet));
-        for(var p:List.copyOf(s.pending.values())) if(hasWorkBudget(started)&&p.prepared!=null&&!held.contains(p.key)&&s.clientChunks.contains(p.key)) {
+        if(s.openBatch!=null) for(var frame:s.openBatch.frames) held.addAll(collectChunkKeys(frame.packet));
+        for(var p:List.copyOf(s.pending.values())) if(hasWorkBudget(started) && p.prepared!=null
+                && s.pending.get(p.key)==p && !held.contains(p.key)
+                && (s.clientChunks.contains(p.key)||s.recoveryChunks.contains(p.key))) {
             // Only unsolicited refreshes can be redundant. Vanilla batches and
             // explicit chunk requests always go through sendBatch with callbacks.
             var previous = s.publicChunks.get(p.key);
@@ -729,57 +878,84 @@ public final class BlindstoneRuntime {
         }
         } finally {workSpentNanos+=System.nanoTime()-started;}
     }
-    private boolean ready(Session s,Batch batch) {
-        for(var frame:batch.frames) for(long key:collectChunkKeys(frame.packet)) {
-            if(s.state.phase(key)==ViewerState.Phase.UNTRACKED) continue;
-            var p=s.pending.get(key);
-            if(p==null) {queueChunk(s,key);return false;}
-            if(p.prepared==null) return false;
-        }
-        return true;
-    }
-    private void sendBatch(Session s,Batch batch) {
-        var outputs=new ArrayList<Frame>();var committed=new LinkedHashMap<Long,Pending>();int count=0;
+    // Only a vanilla stream can publish a prefix. Keep its one start / finish
+    // pair and cumulative count even when a preparation limit spans multiple ticks.
+    private int readyFrames(Session s,Batch batch) {
+        int ready=0;boolean chunkReady=false;
         for(var frame:batch.frames) {
+            for(long key:collectChunkKeys(frame.packet)) {
+                if(s.state.phase(key)==ViewerState.Phase.UNTRACKED) continue;
+                var p=s.pending.get(key);
+                if(p==null||p.prepared==null)
+                    return batch.originalBatch&&chunkReady?ready:0;
+                chunkReady=true;
+            }
+            ready++;
+        }
+        return ready;
+    }
+    private void sendBatch(Session s,Batch batch,int ready) {
+        var outputs=new ArrayList<Frame>();var committed=new LinkedHashMap<Long,Pending>();int count=batch.sentChunks;
+        var frames=List.copyOf(batch.frames.subList(0,ready));
+        for(var frame:frames) {
             if(frame.packet instanceof ClientboundLevelChunkWithLightPacket chunk) {
                 var p=s.pending.get(ChunkPos.pack(chunk.x(),chunk.z()));
-                if(p==null) {complete(s,frame.callback,null);continue;}
-                // Safety may grow while lighting runs; never re-conceal a body cell already delivered.
-                prepareBodySuperset(s,p);
-                outputs.add(new Frame(p.prepared,frame.callback,frame.flush));committed.put(p.key,p);count++;
+                if(p!=null) prepareBodySuperset(s,p);
+                outputs.add(new Frame(p==null?null:p.prepared,frame.callback,frame.flush));
+                if(p!=null) {committed.put(p.key,p);count++;}
             } else if(frame.packet instanceof ClientboundChunkBatchFinishedPacket) outputs.add(new Frame(new ClientboundChunkBatchFinishedPacket(count),frame.callback,frame.flush));
             else if(frame.packet instanceof ClientboundBundlePacket) {
-                var safe=prepareBundle(s,frame.packet,committed);
-                if(safe!=null) outputs.add(new Frame(safe,frame.callback,frame.flush));else complete(s,frame.callback,null);
+                var safe=filterFrame(s,frame.packet,committed);
+                outputs.add(new Frame(safe,frame.callback,frame.flush));
             } else outputs.add(frame);
         }
+        batch.frames.subList(0,ready).clear();batch.sentChunks=count;
         if(batch.originalBatch&&count==0) {
-            if(batch.frames.stream().anyMatch(Frame::flush)) connection(s.player).flushChannel();
+            if(frames.stream().anyMatch(Frame::flush)) connection(s.player).flushChannel();
             outputs.forEach(frame->complete(s,frame.callback,null));
             s.player.connection.chunkSender.onChunkBatchReceivedByClient(9);
             return;
         }
         s.publishingMasks=new HashMap<>();committed.forEach((key,p)->s.publishingMasks.put(key,p.publishedMasks));publishing=true;
-        try {for(var frame:outputs) sendTrusted(s,frame.packet,frame.callback,frame.flush);}
-        finally {publishing=false;s.publishingMasks=Map.of();}
+        int dispatched=0;
+        try {
+            for(;dispatched<outputs.size();dispatched++) {
+                var frame=outputs.get(dispatched);
+                if(frame.packet!=null) sendTrusted(s,frame.packet,frame.callback,frame.flush);
+                else {
+                    if(frame.flush) connection(s.player).flushChannel();
+                    complete(s,frame.callback,null);
+                }
+            }
+        } catch(RuntimeException failure) {
+            // Netty owns callbacks for dispatched frames. Fail the suffix detached from the batch.
+            for(;dispatched<outputs.size();dispatched++) complete(s,outputs.get(dispatched).callback,failure);
+            throw failure;
+        } finally {publishing=false;s.publishingMasks=Map.of();}
         if(!s.player.connection.isAcceptingMessages()) throw new IllegalStateException("Deferred chunk connection closed");
         connection(s.player).flushChannel();
         committed.values().forEach(p->finishChunk(s,p));
     }
     @SuppressWarnings("unchecked")
-    private Packet<?> prepareBundle(Session s,Packet<?> packet,Map<Long,Pending> committed) {
-        if(packet instanceof ClientboundLevelChunkWithLightPacket chunk) {
+    private Packet<?> filterFrame(Session s,Packet<?> packet,Map<Long,Pending> committed) {
+        if(committed!=null && packet instanceof ClientboundLevelChunkWithLightPacket chunk) {
             var p=s.pending.get(ChunkPos.pack(chunk.x(),chunk.z()));if(p==null)return null;
             prepareBodySuperset(s,p);committed.put(p.key,p);return p.prepared;
         }
         if(packet instanceof ClientboundBundlePacket bundle) {
             var children=new ArrayList<Packet<? super ClientGamePacketListener>>();
-            for(var child:bundle.subPackets()) {var safe=prepareBundle(s,child,committed);if(safe!=null)children.add((Packet<? super ClientGamePacketListener>)safe);}
+            for(var child:bundle.subPackets()) {
+                var safe=filterFrame(s,child,committed);
+                if(safe instanceof ClientboundBundlePacket nested) nested.subPackets().forEach(children::add);
+                else if(safe!=null) children.add((Packet<? super ClientGamePacketListener>)safe);
+            }
             diagnostics.observed(BlindstoneDiagnostics.PacketPath.BUNDLES, true);
             diagnostics.enforcement(BlindstoneDiagnostics.PacketPath.BUNDLES, true);
             return children.isEmpty()?null:new ClientboundBundlePacket(children);
         }
-        return PacketFilter.filter(packet,new Context(s,null));
+        if(committed==null) bookkeeping(s,packet);
+        if(packet instanceof ClientboundLightUpdatePacket) return null;
+        return PacketFilter.filter(packet,new Context(s,committed));
     }
     private void prepareBodySuperset(Session s,Pending p) {
         var masks=union(p.publishedMasks,s.state.deliveredSections(p.key));
@@ -814,6 +990,7 @@ public final class BlindstoneRuntime {
         boolean knowledge=addsKnowledge(s.state,p.key,p.publishedMasks);
         var plan=s.state.queue(p.key,p.publishedMasks);
         if(!s.state.markDelivered(plan)) throw new IllegalStateException("Chunk publication was invalidated");
+        s.recoveryChunks.remove(p.key);
         s.clientChunks.add(p.key);s.interruptedSince.remove(p.key);s.pending.remove(p.key,p);s.lightContexts.put(p.key,p.context);s.entityVisibility.clear();
         diagnostics.hookLoaded(BlindstoneDiagnostics.PacketPath.CHUNK_DATA);diagnostics.observed(BlindstoneDiagnostics.PacketPath.CHUNK_DATA,true);
         diagnostics.enforcement(BlindstoneDiagnostics.PacketPath.CHUNK_DATA,true);diagnostics.observed(BlindstoneDiagnostics.PacketPath.LIGHTING,true);
@@ -864,17 +1041,38 @@ public final class BlindstoneRuntime {
     public void geometryChanged(ServerLevel level,BlockPos pos,net.minecraft.world.level.block.state.BlockState before) {
         checkThread();
         if(!supportedWorld(level))return;
-        LightScheduler.changed(lightMemory,level,pos,viewers.values().stream().anyMatch(s->s.level==level));
-        if(viewers.isEmpty())return;
+        long start=System.nanoTime();
+        try {
+            boolean watched=viewers.values().stream().anyMatch(s->s.level==level && affectedByEdit(s,pos));
+            LightScheduler.changed(lightMemory,level,pos,watched);
+            if(watched) updateGeometry(level,pos,before);
+        } finally {
+            workSpentNanos+=System.nanoTime()-start;
+        }
+    }
+
+    private static boolean affectedByEdit(Session s,BlockPos pos) {
+        // A pending job can still refer to the previous accepted origin.
+        if(s.job!=null && s.job.intersectsChanged(pos)) return true;
+        // Rays, entity sight and swept safety can reach adjacent untracked chunks.
+        if(Math.abs(pos.getX()-s.player.getX())<=32 && Math.abs(pos.getZ()-s.player.getZ())<=32) return true;
+        // A terrain horizon spans a chunk and its filtered light can reach one more.
+        int cx=pos.getX()>>4,cz=pos.getZ()>>4;
+        for(int z=cz-2;z<=cz+2;z++) for(int x=cx-2;x<=cx+2;x++)
+            if(s.state.phase(ChunkPos.pack(x,z))!=ViewerState.Phase.UNTRACKED) return true;
+        return false;
+    }
+
+    private void updateGeometry(ServerLevel level,BlockPos pos,net.minecraft.world.level.block.state.BlockState before) {
         var newState=level.getBlockState(pos);
         // Fluid ticks and redstone power dominate block changes. Most alter neither what can be
         // seen past a block nor how light crosses it, so they must not restart queued work.
-        boolean sameSight=before!=null&&com.evanchubbuck.blindstone.visibility.GeometrySnapshot.sameSight(before,newState);
+        boolean sameSight=before!=null&&GeometrySnapshot.sameSight(before,newState);
         // Heights come only from topmost anchors, so nothing below one can move the boundary.
-        boolean sameTerrain=before!=null&&com.evanchubbuck.blindstone.TerrainBoundary.isAnchor(before)==com.evanchubbuck.blindstone.TerrainBoundary.isAnchor(newState)
-                ||pos.getY()<com.evanchubbuck.blindstone.TerrainBoundary.rawSurface(level.getChunkAt(pos),pos.getX(),pos.getZ());
+        boolean sameTerrain=before!=null&&TerrainBoundary.isAnchor(before)==TerrainBoundary.isAnchor(newState)
+                ||pos.getY()<TerrainBoundary.rawSurface(level.getChunkAt(pos),pos.getX(),pos.getZ());
         boolean sameLight=before!=null&&sameTerrain&&!net.minecraft.world.level.lighting.LightEngine.hasDifferentLightProperties(before,newState);
-        for(var s:viewers.values()) if(s.level==level) {
+        for(var s:viewers.values()) if(s.level==level && affectedByEdit(s,pos)) {
             s.publicChunks.remove(ChunkPos.pack(pos));
             double entityRange=configuration.current().settings().revealRangeBlocks()+6;
             // Point-sight endpoints are horizontally within tracking range. Keep all heights:
@@ -882,15 +1080,19 @@ public final class BlindstoneRuntime {
             if(Math.abs(pos.getX()-s.player.getX())<=entityRange
                     &&Math.abs(pos.getZ()-s.player.getZ())<=entityRange) s.entityVisibility.clear();
             boolean sameOre=before!=null&&s.policy.ores().hides(before,pos.getY())==s.policy.ores().hides(newState,pos.getY());
+            // Reclassify the current body's cached coordinates after a new roof or ore.
+            if(!sameTerrain || !sameOre)
+                reclassifyUnsent(s,ChunkPos.containing(pos),sameTerrain?0:1);
             boolean sightChanged=!sameSight||!sameOre;
             // Revocation below discards the views that prove a light result contains this cell.
             boolean lit=lightReveals(s,pos);
             if(sightChanged) revokeUndelivered(s,ChunkPos.containing(pos),pos);
             // Adding full opaque host rock cannot create a new sight path. Completed,
             // fully published discovery needs no recapture; incomplete work is still revoked.
-            boolean settledOcclusion=s.job!=null && s.job.done() && !s.dirty && s.pending.isEmpty()
+            boolean settledOcclusion=before!=null && !GeometrySnapshot.canAnimateAcrossCells(before)
+                    && s.job!=null && s.job.done() && !s.dirty && s.pending.isEmpty()
                     && (newState.is(net.minecraft.world.level.block.Blocks.STONE) || newState.is(net.minecraft.world.level.block.Blocks.DEEPSLATE))
-                    && pos.getY()<com.evanchubbuck.blindstone.TerrainBoundary.rawSurface(level.getChunkAt(pos),pos.getX(),pos.getZ());
+                    && pos.getY()<TerrainBoundary.rawSurface(level.getChunkAt(pos),pos.getX(),pos.getZ());
             // Ore update radius schedules fresh sight, never grants authorization itself.
             int radius = (level.dimension().equals(Level.NETHER) ? configuration.current().settings().netherOre()
                     : configuration.current().settings().ore()).updateRadius();
@@ -928,6 +1130,29 @@ public final class BlindstoneRuntime {
         }
     }
 
+    /** Newly public cells must lose all unsent permissions, including swept
+     * safety from before the first chunk. Delivered knowledge is unchanged. */
+    private void reclassifyUnsent(Session s,ChunkPos changed,int radius) {
+        s.lastCollectedSafety=null;
+        for(int z=changed.z()-radius;z<=changed.z()+radius;z++) for(int x=changed.x()-radius;x<=changed.x()+radius;x++) {
+            long key=ChunkPos.pack(x,z);
+            var desired=s.desired.get(key);
+            if(desired==null) continue;
+            var allowed=privateMasks(s,key,desired,false);
+            if(sameMasks(allowed,desired)) continue;
+            if(allowed.isEmpty()) s.desired.remove(key);
+            else s.desired.put(key,allowed);
+            if(s.bodySafety.containsKey(key)) {
+                var body=privateMasks(s,key,s.bodySafety.get(key),false);
+                if(body.isEmpty()) s.bodySafety.remove(key);
+                else s.bodySafety.put(key,body);
+            }
+            // Retire all frozen dependencies before any reservation can be reused.
+            if(radius==0) invalidateLight(s,ChunkPos.unpack(key));
+            if(allowed.isEmpty() && s.state.deliveredSections(key).isEmpty()) s.maskReservations.remove(key);
+        }
+    }
+
     private static boolean reveals(Map<Integer,SectionVisibility> masks,BlockPos pos) {
         return masks.getOrDefault(pos.getY()>>4,SectionVisibility.none()).isRevealed(pos.getX()&15,pos.getY()&15,pos.getZ()&15);
     }
@@ -946,7 +1171,7 @@ public final class BlindstoneRuntime {
     /** Everyone receives light through these cells, even where an ore's identity is hidden. */
     private static boolean publicTerrain(Session s,BlockPos pos) {
         return !s.policy.terrainEnabled()||!s.policy.protects(pos.getY())||pos.getY()>=s.policy.exteriorMinY()
-                &&pos.getY()>=com.evanchubbuck.blindstone.TerrainBoundary.surface(s.level.getChunkAt(pos),pos.getX(),pos.getZ());
+                &&pos.getY()>=TerrainBoundary.surface(s.level.getChunkAt(pos),pos.getX(),pos.getZ());
     }
     /** Terrain heights are unchanged, so only light within reach of the cell can differ, and for a
      * private cell only the views that contain it. */
@@ -975,7 +1200,7 @@ public final class BlindstoneRuntime {
     private ClientboundLightUpdatePacketData unchangedDarkLight(Session s,BlockPos pos) {
         if(!s.pending.isEmpty() || !s.deferred.isEmpty() || s.lights.pendingCount()!=0 || s.level.getBlockState(pos).getLightEmission()!=0) return null;
         var terrain=s.level.getChunkSource().getChunkNow(pos.getX()>>4,pos.getZ()>>4);
-        if(terrain==null || s.policy.terrainEnabled() && pos.getY()>=com.evanchubbuck.blindstone.TerrainBoundary.rawSurface(terrain,pos.getX(),pos.getZ())) return null;
+        if(terrain==null || s.policy.terrainEnabled() && pos.getY()>=TerrainBoundary.rawSurface(terrain,pos.getX(),pos.getZ())) return null;
         var center=s.lights.peekReady(ChunkPos.containing(pos));
         if(center==null) return null;
         for(int n=-1;n<6;n++) {
@@ -1051,8 +1276,9 @@ public final class BlindstoneRuntime {
     }
     public void chunksChanged(ServerLevel level,ChunkPos chunk) {
         checkThread();if(!supportedWorld(level))return;
-        com.evanchubbuck.blindstone.TerrainBoundary.invalidateNeighborhood(level,chunk);
+        TerrainBoundary.invalidateNeighborhood(level,chunk);
         for(var s:viewers.values()) if(s.level==level&&s.lights!=null) {
+            reclassifyUnsent(s,chunk,1);
             revokeUndelivered(s,chunk,null);
             if(s.job!=null&&s.job.intersectsChanged(chunk)) {s.job=null;s.dirty=true;}
             if(s.exteriorEmpty && Math.abs(chunk.x()-s.player.chunkPosition().x())<=2 && Math.abs(chunk.z()-s.player.chunkPosition().z())<=2) s.dirty=true;
@@ -1102,7 +1328,9 @@ public final class BlindstoneRuntime {
         return new SightDecision(false,complete);
     }
     private boolean authorized(Session s,BlockPos pos) {
-        if(!s.policy.protects(s.level, pos))return true;
+        return !s.policy.protects(s.level,pos) || delivered(s,pos);
+    }
+    private boolean delivered(Session s,BlockPos pos) {
         long key=ChunkPos.pack(pos);
         var mask=s.state.delivered(key,pos.getY()>>4);
         if(publishing)mask=mask.union(s.publishingMasks.getOrDefault(key,Map.of()).getOrDefault(pos.getY()>>4,SectionVisibility.none()));
@@ -1110,7 +1338,10 @@ public final class BlindstoneRuntime {
     }
     private boolean bodySafetyDelivered(Session s) {
         var safety=safetyResult(s,safetyInput(s));
-        return safety.safetyComplete()&&safety.chunks().entrySet().stream().allMatch(e->!addsKnowledge(s.state,e.getKey(),e.getValue()));
+        return safety.safetyComplete() && safety.chunks().entrySet().stream().allMatch(e->{
+            if(s.state.phase(e.getKey())==ViewerState.Phase.UNTRACKED) return false;
+            return !addsKnowledge(s.state,e.getKey(),privateMasks(s,e.getKey(),e.getValue(),false));
+        });
     }
     public void reset(ServerPlayer player) {
         checkThread();var s=viewers.get(player.getUUID());if(s==null)return;
@@ -1152,7 +1383,12 @@ public final class BlindstoneRuntime {
         updateCounts();
     }
     public void remove(ServerPlayer player) {
-        checkThread();var s=viewers.remove(player.getUUID());if(s!=null)s.clearLighting();updateCounts();
+        checkThread();
+        var s=viewers.get(player.getUUID());
+        if(s==null || s.player!=player) return;
+        viewers.remove(player.getUUID());
+        s.clearLighting();
+        updateCounts();
     }
     public void failSystemically(BlindstoneDiagnostics.Subsystem subsystem,BlindstoneDiagnostics.Failure failure) {
         checkThread();failed=true;diagnostics.activation(BlindstoneDiagnostics.Activation.REFUSED);diagnostics.failed(subsystem,failure);
@@ -1163,7 +1399,7 @@ public final class BlindstoneRuntime {
         try {
             configuration.reload(server.overworld(),candidate->{
                 if(!viewers.isEmpty() && (!candidate.policy().equals(configuration.current().policy())
-                        || !candidate.settings().netherOre().resolve().equals(configuration.current().settings().netherOre().resolve())))
+                        || !candidate.netherPolicy().equals(configuration.current().netherPolicy())))
                     throw new IllegalArgumentException("Changing concealment rules requires all viewers to disconnect first");
                 if(viewers.values().stream().anyMatch(s->s.state.trackedCount()>candidate.settings().budgets().maxTrackedChunksPerViewer()))
                     throw new IllegalArgumentException("New tracking budget cannot contain active viewers");
@@ -1171,7 +1407,21 @@ public final class BlindstoneRuntime {
                 if (viewers.size() > limits.maxViewers() || reservedMaskBytes() > limits.maxMaskBytes()
                         || viewers.values().stream().mapToLong(s -> s.state.trackedCount()).sum() > limits.maxGlobalTrackedChunks())
                     throw new IllegalArgumentException("New global budgets cannot contain active viewers");
-                for(var s:viewers.values()){s.reprepareLighting();s.desired.clear();s.entityVisibility.clear();s.job=null;s.previousBody=null;s.previousVehicle=null;s.previousVehicleId=-1;s.dirty=true;}
+                int capacity=Math.min(limits.maxQueuedChunksPerViewer(),limits.maxGlobalQueuedChunks());
+                for(var s:viewers.values()) for(var batch:s.batches)
+                    if(batch.atomicKeys.size()>capacity)
+                        throw new IllegalArgumentException("New queue budgets cannot contain a pending atomic bundle");
+                for(var s:viewers.values()) {
+                    s.state.setMaxTrackedChunks(limits.maxTrackedChunksPerViewer());
+                    s.reprepareLighting();
+                    s.desired.clear();
+                    s.entityVisibility.clear();
+                    s.job=null;
+                    s.previousBody=null;
+                    s.previousVehicle=null;
+                    s.previousVehicleId=-1;
+                    s.dirty=true;
+                }
             });
             for(var s:viewers.values())requeueTracked(s, s.state.trackedChunks());
             diagnostics.increment(BlindstoneDiagnostics.Counter.CONFIG_RELOADS);
@@ -1289,11 +1539,19 @@ public final class BlindstoneRuntime {
         return null;
     }
     private final class Context implements PacketFilter.Context {
-        final Session s;final Map<Long,Map<Integer,SectionVisibility>> frozen;
-        Context(Session s,Map<Long,Map<Integer,SectionVisibility>> frozen){this.s=s;this.frozen=frozen;}
+        final Session s;
+        // Only earlier chunks of this bundle are visible to later children.
+        // These masks stay provisional until the whole frame is dispatched.
+        final Map<Long,Pending> preceding;
+        Context(Session s,Map<Long,Pending> preceding){this.s=s;this.preceding=preceding;}
+        public boolean deferred(){return preceding!=null;}
         public ServerLevel level(){return s.level;}
         public ConcealmentPolicy policy(){return s.policy;}
-        public boolean isAuthorized(BlockPos pos){return authorized(s,pos);}
+        public boolean isAuthorized(BlockPos pos){return !s.policy.protects(s.level,pos) || discovered(pos);}
+        public boolean discovered(BlockPos pos){
+            var p=preceding==null?null:preceding.get(ChunkPos.pack(pos));
+            return p!=null && reveals(p.publishedMasks,pos) || delivered(s,pos);
+        }
         public boolean needsCorrection(BlockPos pos) {
             return s.player.isWithinBlockInteractionRange(pos, 1.0);
         }
@@ -1310,7 +1568,10 @@ public final class BlindstoneRuntime {
         public boolean isPlayerEntity(int id){return id==s.player.getId()||s.level.getEntity(id)instanceof Player;}
         public void entitySpawned(int id){if(s.announced.size()>=MAX_KNOWN_ENTITIES&&!s.announced.contains(id))throw new IllegalStateException("Entity memory budget exhausted");s.announced.add(id);}
         public void entityRemoved(int id){s.announced.remove(id);}
-        public Map<Integer,SectionVisibility> masks(ChunkPos chunk){return frozen==null?s.state.deliveredSections(chunk.pack()):frozen.getOrDefault(chunk.pack(),Map.of());}
+        public Map<Integer,SectionVisibility> masks(ChunkPos chunk){
+            var p=preceding==null?null:preceding.get(chunk.pack());
+            return p==null ? s.state.deliveredSections(chunk.pack()) : p.publishedMasks;
+        }
         public Vec3 viewerPosition(){return s.player.position();}
         public ClientboundLightUpdatePacketData light(ChunkPos chunk){if(s.engineLight)return engineLight(s,chunk);var p=s.pending.get(chunk.pack());var light=p==null?null:s.lights.getReady(chunk,p.generation);if(light==null)throw new IllegalStateException("Filtered lighting is not ready");return light;}
     }
@@ -1321,8 +1582,10 @@ public final class BlindstoneRuntime {
     }
     private static final class Session {
         final ServerPlayer player;final ServerLevel level;final ViewerState state;final ConcealmentPolicy policy;
+        final net.minecraft.server.network.ServerGamePacketListenerImpl listener;
         final Map<Integer,EntitySight> entityVisibility=new HashMap<>();
         final Set<Integer> announced=new HashSet<>();final Set<Long> clientChunks=new HashSet<>();
+        final Set<Long> recoveryChunks=new HashSet<>();
         final Map<Long,Map<Integer,SectionVisibility>> desired=new HashMap<>();
         final Map<Long,PacketFilter.Context> lightContexts=new HashMap<>();
         final Map<Long,DeliveredPublicChunk> publicChunks = new HashMap<>();
@@ -1336,19 +1599,29 @@ public final class BlindstoneRuntime {
         int previousVehicleId=-1;AABB previousBody,previousVehicle;VisibilityEvaluator.Job job;Vec3 jobOrigin;AABB jobBody;
         long lastRefresh=-100,lastSafeDelivery;int rayWorkUsed;boolean dirty=true,exteriorEmpty,exteriorSight;
         Map<Long,Map<Integer,SectionVisibility>> publishingMasks=Map.of();
-        Session(ServerPlayer player,BlindstoneConfig.EffectiveConfig config){this.player=player;level=player.level();policy=config.settings().policyFor(level);engineLight=level.dimension().equals(Level.NETHER)&&policy.preservesNetherLight();state=new ViewerState(config.settings().budgets().maxTrackedChunksPerViewer(),policy.minY()>>4,policy.maxY()>>4);}
+        Session(ServerPlayer player,BlindstoneConfig.EffectiveConfig config){this.player=player;listener=player.connection;level=player.level();policy=config.policyFor(level);engineLight=level.dimension().equals(Level.NETHER)&&policy.preservesNetherLight();state=new ViewerState(config.settings().budgets().maxTrackedChunksPerViewer(),policy.minY()>>4,policy.maxY()>>4);}
         VisibilityEvaluator.SafetyInput cachedSafetyInput,lastCollectedSafety;
         VisibilityEvaluator.Result safetyResult;
         // Most recently accepted body cells. Recollected on movement and cleared on any reset.
         Map<Long,Map<Integer,SectionVisibility>> bodySafety=Map.of();
         // Cells reachable by the sight jobs behind any unsent mask.
-        final List<com.evanchubbuck.blindstone.visibility.GeometrySnapshot.Reach> sightEvidence=new ArrayList<>();
+        final List<GeometrySnapshot.Reach> sightEvidence=new ArrayList<>();
         boolean unprovenSight;
         BlockPos opening;
         boolean safetyPublished;
         void reprepareLighting(){publicChunks.clear();opening=null;safetyResult=null;lastCollectedSafety=null;bodySafety=Map.of();if(lights!=null)lights.reset();pending.clear();deferred.clear();interruptedSince.clear();lightContexts.clear();publishingMasks=Map.of();}
         void clearLighting(){
-            var connection=player.connection==null?null:((com.evanchubbuck.blindstone.mixin.ServerCommonListenerAccess)player.connection).blindstone$connection();
+            // A visibility-only session can have no network listener.
+            if(batches.isEmpty() && openBatch==null) {
+                reprepareLighting();
+                return;
+            }
+            var connection=((com.evanchubbuck.blindstone.mixin.ServerCommonListenerAccess)listener).blindstone$connection();
+            // The sender charges a credit before the start frame. A retained listener
+            // cannot receive an acknowledgment for a finish that was never dispatched.
+            for(var batch:batches) if(batch.originalBatch && !batch.frames.isEmpty())
+                listener.chunkSender.onChunkBatchReceivedByClient(9);
+            if(openBatch!=null) listener.chunkSender.onChunkBatchReceivedByClient(9);
             var failure=new IllegalStateException("Blindstone delivery session ended before publication");
             for(var batch:batches) for(var frame:batch.frames) if(frame.callback!=null)
                 ((PacketCompletion)connection).blindstone$complete(frame.callback,failure);
@@ -1366,8 +1639,17 @@ public final class BlindstoneRuntime {
         Pending(long key,Map<Integer,SectionVisibility>masks,long generation,long tick){this.key=key;this.masks=masks;this.generation=generation;queuedTick=tick;}
     }
     private static final class Batch {
-        final boolean originalBatch;final long tick;final List<Frame>frames=new ArrayList<>();int chunkCount;
-        Batch(boolean originalBatch,long tick){this.originalBatch=originalBatch;this.tick=tick;}
+        final boolean originalBatch;
+        final long tick;
+        final List<Frame> frames=new ArrayList<>();
+        final Set<Long> atomicKeys;
+        int chunkCount,sentChunks;
+        Batch(boolean originalBatch,long tick){this(originalBatch,tick,Set.of());}
+        Batch(boolean originalBatch,long tick,Set<Long> keys){
+            this.originalBatch=originalBatch;
+            this.tick=tick;
+            this.atomicKeys=Set.copyOf(keys);
+        }
     }
     private record EntitySight(UUID uuid,Vec3 eyes,AABB box,boolean visible){}
     private record SightDecision(boolean visible,boolean complete){}

@@ -28,6 +28,9 @@ public record BlindstoneConfig(int schemaVersion, List<String> dimensions, int p
         if (ore == null || netherOre == null) throw invalid("ore is required");
         if (replacements == null || budgets == null) throw invalid("replacements and budgets are required");
         range("revealRangeBlocks", revealRangeBlocks, 4, 16);
+        int required = com.evanchubbuck.blindstone.visibility.VisibilityEvaluator.snapshotBlockBound(revealRangeBlocks);
+        if (budgets.maxSnapshotBlocksPerJob() < required)
+            throw invalid("maxSnapshotBlocksPerJob must be at least " + required + " for revealRangeBlocks=" + revealRangeBlocks);
         range("refreshIntervalTicks", refreshIntervalTicks, 1, 20);
         if (movementSafetyRadiusBlocks != 0.0625)
             throw invalid("movementSafetyRadiusBlocks must be exactly 0.0625 for the tested expanded-body envelope");
@@ -51,7 +54,7 @@ public record BlindstoneConfig(int schemaVersion, List<String> dimensions, int p
         long maskBytesPerChunk = ((long) protectedMaxY - worldMinY) / 16 * 1024;
         if (budgets.maxMaskBytes() < maskBytesPerChunk)
             throw invalid("maxMaskBytes cannot hold one tracked chunk's delivered and pending masks");
-        return new EffectiveConfig(this, policy, maskBytesPerChunk);
+        return new EffectiveConfig(this, policy, maskBytesPerChunk, netherOre.resolve());
     }
 
     public ConcealmentPolicy policyFor(net.minecraft.server.level.ServerLevel level) {
@@ -134,7 +137,15 @@ public record BlindstoneConfig(int schemaVersion, List<String> dimensions, int p
         }
     }
 
-    public record EffectiveConfig(BlindstoneConfig settings, ConcealmentPolicy policy, long maskBytesPerTrackedChunk) { }
+    public record EffectiveConfig(BlindstoneConfig settings, ConcealmentPolicy policy, long maskBytesPerTrackedChunk,
+            com.evanchubbuck.blindstone.OrePolicy netherPolicy) {
+        public ConcealmentPolicy policyFor(net.minecraft.server.level.ServerLevel level) {
+            if (level.dimension().equals(net.minecraft.world.level.Level.OVERWORLD)) return policy;
+            if (level.dimension().equals(net.minecraft.world.level.Level.NETHER))
+                return new ConcealmentPolicy(level.getMinY(), level.getMaxY() + 1, level.getMinY(), netherPolicy, false);
+            throw invalid("Unsupported dimension");
+        }
+    }
 
     private static void range(String key, long value, long min, long max) {
         if (value < min || value > max) throw invalid(key + " must be inside [" + min + "," + max + "]");

@@ -1,5 +1,6 @@
 """Exercise the refusal paths without Gradle or a game process."""
 from pathlib import Path
+import os
 import subprocess
 import tempfile
 import unittest
@@ -24,6 +25,10 @@ class LaunchQuarantine(unittest.TestCase):
         self.assertIn("apply from: 'gradle/gametest-quarantine.gradle'", (ROOT / 'build.gradle').read_text())
         # Run only Groovy's interpreter with fake graph/task types, never Gradle.
         jdks = list((Path.home() / '.local/jdks').glob('temurin-25*/bin/java'))
+        if os.environ.get('JAVA_HOME'):
+            java = Path(os.environ['JAVA_HOME']) / 'bin/java'
+            if java.is_file():
+                jdks.append(java)
         groovy = list((Path.home() / '.gradle/wrapper/dists').glob('gradle-9.6.1-bin/*/gradle-9.6.1/lib/groovy-4*.jar'))
         if not jdks or not groovy:
             self.skipTest('Cached Java 25/Groovy unavailable; no download attempted')

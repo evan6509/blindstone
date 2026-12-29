@@ -168,6 +168,19 @@ public final class RuntimeGameTests {
     }
 
     @GameTest
+    public void asynchronousNetworkChartPongPreservesTransportCompletion(GameTestHelper helper) throws Exception {
+        try (var fixture = new Fixture(helper)) {
+            var calls = new AtomicInteger();
+            var worker = new Thread(() -> fixture.connection.send(new net.minecraft.network.protocol.ping.ClientboundPongResponsePacket(42L),
+                    f -> { if (f.isSuccess()) calls.incrementAndGet(); }));
+            worker.start(); worker.join(5000);
+            helper.assertTrue(fixture.take().size() == 1 && fixture.connection.isConnected() && calls.get() == 1,
+                    "Network-chart pong replies remain supported off-thread");
+        }
+        helper.succeed();
+    }
+
+    @GameTest
     public void suppressedFlushPublishesEarlierUnflushedFrame(GameTestHelper helper) throws Exception {
         try (var fixture = new Fixture(helper)) {
             var pos = new BlockPos(0, 20, 0);

@@ -115,7 +115,11 @@ public final class ConfigurationGameTests {
     @GameTest
     public void boundedConfigurationRejectsImpossibleAndUnboundedWork(GameTestHelper helper) {
         String json = ConfigCodec.encode(BlindstoneConfig.defaults());
+        var exact = ConfigCodec.decode(json.replace("\"maxSnapshotBlocksPerJob\": 262144", "\"maxSnapshotBlocksPerJob\": 42875"));
+        helper.assertTrue(exact.budgets().maxSnapshotBlocksPerJob() == 42875, "Exact range-16 snapshot budget must fit");
         for (String invalid : List.of(
+                json.replace("\"maxSnapshotBlocksPerJob\": 262144", "\"maxSnapshotBlocksPerJob\": 4096"),
+                json.replace("\"maxSnapshotBlocksPerJob\": 262144", "\"maxSnapshotBlocksPerJob\": 42874"),
                 json.replace("\"maxViewers\": 128", "\"maxViewers\": 0"),
                 json.replace("\"maxQueuedChunksPerViewer\": 128", "\"maxQueuedChunksPerViewer\": 1025"),
                 json.replace("\"maxGeometryChecksPerTickGlobal\": 262144", "\"maxGeometryChecksPerTickGlobal\": 8191"),
@@ -141,6 +145,10 @@ public final class ConfigurationGameTests {
             fails(helper, () -> manager.reload(helper.getLevel(), candidate -> invalidated[0] = true), IllegalArgumentException.class);
             helper.assertTrue(!invalidated[0] && manager.current() == original && manager.generation() == 1,
                     "Invalid reload must retain current configuration without invalidating active work");
+            Files.writeString(file, defaults.replace("\"maxSnapshotBlocksPerJob\": 262144", "\"maxSnapshotBlocksPerJob\": 4096"));
+            fails(helper, () -> manager.reload(helper.getLevel(), candidate -> invalidated[0] = true), IllegalArgumentException.class);
+            helper.assertTrue(!invalidated[0] && manager.current() == original && manager.generation() == 1,
+                    "A range/budget mismatch must be rejected before invalidation");
             Files.writeString(file, defaults.replace("\"protectedMaxY\": 320", "\"protectedMaxY\": 48"));
             var replacement = manager.reload(helper.getLevel(), candidate -> {
                 helper.assertTrue(manager.current() == original && candidate.policy().maxY() == 48,
