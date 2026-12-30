@@ -314,8 +314,8 @@ public final class PlayableGameTests {
                         // when the production budget defers the subsequent sight/light work.
                         long firstQueued=((Number)first.get("queued")).longValue();
                         acceptanceGate(initial,failures,"first_frame_work.queued",firstQueued,">=",9L*count,firstQueued>=9L*count);
-                        // Packet/safety work may exhaust the real 5-ms budget before sight.
-                        // Prove fresh columns when sight actually runs, within the active prefix;
+                        // Safety can scan columns during interception. If it doesn't, packet
+                        // work may defer sight. Prove fresh columns within the active prefix;
                         // legitimate reuse later in that same frame is not prewarming.
                         @SuppressWarnings("unchecked") var work=(List<Map<String,Long>>)initial.get("frame_work");
                         int scanFrame=-1;long hitsBeforeScan=0;
@@ -349,31 +349,30 @@ public final class PlayableGameTests {
                         row.put("status","preparing");results.add(row);
                         if(count==8 && event.equals("ore-exposure"))
                             assertBenchmarkOre(helper,viewers,origin,Blocks.STONE);
-                        long start=System.nanoTime();
-                        if(event.equals("single-edit")) terrain.put(origin.offset(1,1,1),Blocks.STONE.defaultBlockState());
-                        if(event.equals("ore-exposure")) terrain.put(origin.offset(0,3,0),Blocks.AIR.defaultBlockState());
-                        if(event.equals("four-cell-burst")) for(int x=0;x<4;x++) terrain.put(origin.offset(x,1,-1),Blocks.STONE.defaultBlockState());
-                        if(event.equals("roof")) terrain.put(origin.offset(0,16,0),Blocks.AIR.defaultBlockState());
-                        if(event.equals("shaft")) for(int y=4;y<=16;y++) terrain.put(origin.offset(1,y,0),Blocks.AIR.defaultBlockState());
-                        if(event.equals("movement")) for(var viewer:viewers) viewer.player.setPos(origin.getX()+3.5,origin.getY(),origin.getZ()+0.5);
-                        if(event.equals("stream")) for(var viewer:viewers) {
-                            var cp=viewer.player.chunkPosition();
-
-                            for(int z=-1;z<=1;z++) for(int x=-1;x<=1;x++)
-                                viewer.connection.send(new net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket(new ChunkPos(cp.x()+x,cp.z()+z)));
-                            viewer.player.setPos(incoming.getX()+0.5,incoming.getY(),incoming.getZ()+0.5);
-                            // Same lifecycle reset as an accepted teleport; never forge a 128-block body sweep.
-                            settings.runtime.reset(viewer.player);
-                            for(int z=-1;z<=1;z++) for(int x=-1;x<=1;x++) {
-                                var chunk=helper.getLevel().getChunk(cp.x()+x+8,cp.z()+z);
-                                viewer.connection.send(new ClientboundLevelChunkWithLightPacket(chunk,helper.getLevel().getLightEngine(),null,null));
-                            }
+                        Runnable firstFrame=()->{};
+                        if(event.equals("stream")) {
+                            // Interception classifies the body synchronously. As with initial delivery,
+                            // start the frame counters before sending any destination chunks.
+                            firstFrame=()-> {
+                                long start=System.nanoTime();
+                                streamMountainChunks(helper,viewers,incoming);
+                                row.put("event_ns",System.nanoTime()-start);
+                            };
+                        } else {
+                            long start=System.nanoTime();
+                            if(event.equals("single-edit")) terrain.put(origin.offset(1,1,1),Blocks.STONE.defaultBlockState());
+                            if(event.equals("ore-exposure")) terrain.put(origin.offset(0,3,0),Blocks.AIR.defaultBlockState());
+                            if(event.equals("four-cell-burst")) for(int x=0;x<4;x++) terrain.put(origin.offset(x,1,-1),Blocks.STONE.defaultBlockState());
+                            if(event.equals("roof")) terrain.put(origin.offset(0,16,0),Blocks.AIR.defaultBlockState());
+                            if(event.equals("shaft")) for(int y=4;y<=16;y++) terrain.put(origin.offset(1,y,0),Blocks.AIR.defaultBlockState());
+                            if(event.equals("movement")) for(var viewer:viewers) viewer.player.setPos(origin.getX()+3.5,origin.getY(),origin.getZ()+0.5);
+                            if(event.equals("resend")) for(var viewer:viewers) viewer.connection.send(viewer.source());
+                            row.put("event_ns",System.nanoTime()-start);
                         }
-                        if(event.equals("resend")) for(var viewer:viewers) viewer.connection.send(viewer.source());
-                        long eventNanos=System.nanoTime()-start;
-                        row.put("event_ns",eventNanos);row.put("status","settling");
-                        try { row.putAll(settleBenchmark(helper,settings.runtime,viewers));row.put("status","delivered"); }
+                        row.put("status","settling");
+                        try { row.putAll(settleBenchmark(helper,settings.runtime,viewers,firstFrame));row.put("status","delivered"); }
                         catch(RuntimeException | Error failure) {row.put("status","failed");row.put("failure",failure.toString());throw failure;}
+                        long eventNanos=((Number)row.get("event_ns")).longValue();
                         if(count==8 && event.equals("ore-exposure")) {
                             assertBenchmarkOre(helper,viewers,origin,Blocks.DIAMOND_ORE);
                             row.put("concealed_before_open",true);row.put("discovered_after_open",true);
@@ -391,6 +390,9 @@ public final class PlayableGameTests {
                         int drain=((Number)row.getOrDefault("drain_refreshes",((Number)row.get("samples")).intValue()-16)).intValue();
                         row.put("drain_refreshes",drain);
                         if(cold && event.equals("stream")) {
+                            var first=(Map<?,?>)row.get("first_frame_work");
+                            long queued=((Number)first.get("queued")).longValue();
+                            acceptanceGate(row,failures,"first_frame_work.queued",queued,">=",9L*count,queued>=9L*count);
                             long scans=((Number)row.get("boundaryScans")).longValue();
                             acceptanceGate(row,failures,"boundaryScans",scans,">=",9*256,scans>=9*256);
                         }
@@ -409,6 +411,21 @@ public final class PlayableGameTests {
         }
         helper.assertTrue(failures.isEmpty(),"Mountain/ore cold="+cold+" acceptance gate failures: "+String.join("; ",failures));
         helper.succeed();
+    }
+
+    private static void streamMountainChunks(GameTestHelper helper, List<Viewer> viewers, BlockPos incoming) {
+        var destination = ChunkPos.containing(incoming);
+        for (var viewer : viewers) {
+            var previous = viewer.player.chunkPosition();
+            for (int z=-1; z<=1; z++) for (int x=-1; x<=1; x++)
+                viewer.connection.send(new net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket(
+                        new ChunkPos(previous.x()+x, previous.z()+z)));
+            viewer.player.setPos(incoming.getX()+0.5, incoming.getY(), incoming.getZ()+0.5);
+            // Same lifecycle reset as an accepted teleport; never forge a 128-block body sweep.
+            viewer.runtime.reset(viewer.player);
+            for (int z=-1; z<=1; z++) for (int x=-1; x<=1; x++)
+                sendChunk(helper,viewer,new ChunkPos(destination.x()+x,destination.z()+z));
+        }
     }
 
     /** Twenty identical roof openings with measured restorations between them. Quiet
@@ -1155,6 +1172,12 @@ public final class PlayableGameTests {
                 var viewers = List.of(a,b);
                 var chunk = ChunkPos.containing(feet);
                 for (var viewer : viewers) sendChunk(helper, viewer, chunk);
+                var session = session(a);
+                helper.assertTrue(pending(session,chunk.pack()) != null && !pendingContains(session,chunk.pack(),feet),
+                        "Public air must not grant private body knowledge while queued");
+                settings.runtime.chunksChanged(helper.getLevel(),new ChunkPos(chunk.x()+1,chunk.z()));
+                helper.assertTrue(pending(session,chunk.pack()) != null && !pendingContains(session,chunk.pack(),feet),
+                        "Neighbor reclassification must keep public air out of the queued mask");
                 settleBenchmark(helper,settings.runtime,viewers);
                 helper.assertTrue(settings.runtime.inspect(a.player).contains("reserved mask bytes=0;"),
                         "Walking through public air must not reserve private masks");
@@ -1524,6 +1547,9 @@ public final class PlayableGameTests {
     public void hiddenFluidChangesDoNotRestartInitialDelivery(GameTestHelper helper) throws Exception {
         try (var settings = new Settings(helper); var terrain = new Terrain(helper.getLevel())) {
             var origin = surface(helper);
+            // Open surface air needs no private mask. Put the body under a geological roof.
+            terrain.put(origin, Blocks.AIR.defaultBlockState());
+            terrain.put(origin.above(3), Blocks.STONE.defaultBlockState());
             var buried = origin.atY(-20);
             terrain.put(buried, Blocks.WATER.defaultBlockState());
             try (var viewer = new Viewer(helper, origin)) {
@@ -1539,6 +1565,8 @@ public final class PlayableGameTests {
                             "A buried edit restarted the initial chunk");
                 }
                 drive(helper, settings.runtime, List.of(viewer), () -> !viewer.chunks().isEmpty(), "buried fluid");
+                helper.assertTrue(block(helper.getLevel(), viewer.chunks().getFirst(), origin).isAir(),
+                        "The first chunk must deliver the covered body as air");
                 helper.assertTrue(block(helper.getLevel(), viewer.chunks().getFirst(), buried).is(Blocks.DEEPSLATE),
                         "The buried fluid stays concealed");
             }
@@ -1548,22 +1576,33 @@ public final class PlayableGameTests {
 
     @GameTest
     public void neighborLoadsAndNewSectionsKeepBodySafetyQueued(GameTestHelper helper) throws Exception {
-        try (var settings = new Settings(helper); var viewer = new Viewer(helper, surface(helper))) {
+        try (var settings = new Settings(helper); var terrain = new Terrain(helper.getLevel())) {
             var origin = surface(helper);
-            long key = ChunkPos.pack(origin);
-            viewer.connection.send(viewer.source());
-            // World generation announces neighbors one at a time while the first chunk waits.
-            for (int i = 0; i < 3; i++) {
-                settings.runtime.chunksChanged(helper.getLevel(), new ChunkPos(ChunkPos.getX(key) + 2, ChunkPos.getZ(key)));
-                helper.assertTrue(pendingContains(session(viewer), key, origin),
-                        "A neighboring chunk load dropped body safety from the queued chunk");
-            }
-            // A body entering another section must replace the queued mask before delivery.
             var higher = origin.above(32);
-            viewer.player.setPos(higher.getX() + 0.5, higher.getY(), higher.getZ() + 0.5);
-            viewer.connection.send(viewer.source());
-            helper.assertTrue(pendingContains(session(viewer), key, higher),
-                    "A newly occupied section was missing from the queued chunk");
+            // Both occupied sections must be private for the queue to need either bit.
+            terrain.put(origin, Blocks.AIR.defaultBlockState());
+            terrain.put(higher, Blocks.AIR.defaultBlockState());
+            terrain.put(higher.above(3), Blocks.STONE.defaultBlockState());
+            long key = ChunkPos.pack(origin);
+            try (var viewer = new Viewer(helper, origin)) {
+                viewer.connection.send(viewer.source());
+                var session = session(viewer);
+                helper.assertTrue(pendingContains(session, key, origin), "Initial covered body must be queued");
+                // Exercise both terrain reclassification and the outer lighting neighborhood.
+                for (int distance : List.of(2, 1, 2)) {
+                    settings.runtime.chunksChanged(helper.getLevel(), new ChunkPos(ChunkPos.getX(key) + distance, ChunkPos.getZ(key)));
+                    helper.assertTrue(pendingContains(session, key, origin),
+                            "A neighboring chunk load dropped body safety from the queued chunk");
+                }
+                viewer.player.setPos(higher.getX() + 0.5, higher.getY(), higher.getZ() + 0.5);
+                viewer.connection.send(viewer.source());
+                helper.assertTrue(pendingContains(session, key, origin) && pendingContains(session, key, higher),
+                        "Both occupied sections must remain queued until first delivery");
+                drive(helper, settings.runtime, List.of(viewer), () -> !viewer.chunks().isEmpty(), "queued body sections");
+                var first = viewer.chunks().getFirst();
+                helper.assertTrue(block(helper.getLevel(), first, origin).isAir() && block(helper.getLevel(), first, higher).isAir(),
+                        "The first chunk must deliver both covered body cells");
+            }
         }
         helper.succeed();
     }
