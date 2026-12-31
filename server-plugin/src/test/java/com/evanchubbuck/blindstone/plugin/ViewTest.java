@@ -198,6 +198,17 @@ class ViewTest {
         verify(player, times(2)).showEntity(plugin, mob);
     }
 
+    @Test void permanentReleaseFailureDoesNotStarveOtherTargets() {
+        view.scan();
+        visible.add(mob);
+        doThrow(new IllegalStateException("permanent")).when(player).showEntity(plugin, mob);
+        var other = add(Mob.class, 10);
+        for (int i = 0; i < 20; i++) assertThrows(IllegalStateException.class, view::scan);
+        verify(player, times(20)).showEntity(plugin, mob);
+        verify(player, times(1)).hideEntity(plugin, other);
+        assertEquals(Set.of(mob, other), ours);
+    }
+
     @Test void boundedRotationAndRediscoveryEvenOutsideCandidateBatch() {
         for (int i = 0; i < View.LIMIT; i++) add(Mob.class, 12);
         view.scan();

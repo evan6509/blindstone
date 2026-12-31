@@ -1,5 +1,7 @@
 """Run Loom from a fresh private source snapshot without changing checkout permissions."""
 import argparse
+import json
+import re
 import os
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -8,6 +10,46 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+# Fail closed on a removed or unregistered suite as well as on a partially
+# collected XML report. Keep the named end-to-end checks below as a second gate.
+MIN_CASES = {
+    'BlindstoneGameTests': 24, 'ClientChunkGameTests': 1, 'ConfigurationGameTests': 13,
+    'DeliveryRegressionGameTests': 21, 'FilteredLightGameTests': 20, 'LiveConnectionGameTests': 3,
+    'PacketFilterGameTests': 45, 'PlayableGameTests': 47, 'RuntimeGameTests': 29, 'VisibilityGameTests': 27,
+}
+
+
+def required_cases(root):
+    source = root / 'src/gametest'
+    metadata = json.loads((source / 'resources/fabric.mod.json').read_text())
+    entries = set(metadata['entrypoints']['fabric-gametest'])
+    suites = {entry.rsplit('.', 1)[-1] for entry in entries}
+    if not suites.issuperset(MIN_CASES):
+        raise ValueError(f'Missing GameTest suites: {sorted(MIN_CASES.keys() - suites)}')
+    cases = set()
+    for entry in sorted(entries):
+        name = entry.rsplit('.', 1)[-1]
+        code = (source / 'java' / (entry.replace('.', '/') + '.java')).read_text()
+        methods = re.findall(r'@GameTest(?:\([^)]*\))?\s+(?:@SuppressWarnings\([^)]*\)\s+)?public\s+void\s+(\w+)\s*\(', code)
+        if len(methods) != code.count('@GameTest') or len(methods) < MIN_CASES.get(name, 1):
+            raise ValueError(f'Incomplete GameTest inventory in {entry}')
+        for method in methods:
+            # Fabric 4.0.34 TestAnnotationLocator.TestMethod.camelToSnake.
+            case = metadata['id'] + ':' + re.sub(r'([a-z])([A-Z])', r'\1_\2', name + '_' + method).lower()
+            if case in cases:
+                raise ValueError(f'Duplicate GameTest id {case}')
+            cases.add(case)
+    return cases
+
+
+def check_inventory(root, xml):
+    cases = [case.get('name') for case in xml.iter('testcase')]
+    missing = required_cases(root) - set(cases)
+    if missing or len(cases) != len(set(cases)):
+        raise ValueError(f'Incomplete or duplicate GameTest evidence. Missing {sorted(missing)}')
+    return set(cases)
 
 
 def main():
@@ -44,7 +86,7 @@ def main():
         xml = ET.parse(report / 'gametest-results.xml')
         if any(xml.findall('.//' + tag) for tag in ('failure', 'error', 'skipped')):
             raise SystemExit('Failed, errored or skipped GameTests')
-        cases = {case.get('name') for case in xml.iter('testcase')}
+        cases = check_inventory(work, xml)
         if not cases.issuperset({
                 'blindstone_tests:blindstone_game_tests_delivered_masks_remain_frozen_across_tracking_changes',
                 'blindstone_tests:packet_filter_game_tests_terrain_columns_remain_stable_across_invalidation',

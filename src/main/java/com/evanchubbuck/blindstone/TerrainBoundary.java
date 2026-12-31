@@ -173,16 +173,21 @@ public final class TerrainBoundary {
         return closeHeights(neighbors, live ? chunk.getMaxY() : Integer.MIN_VALUE);
     }
 
-    // A radius-two square maximum followed by a square minimum closes narrow
-    // holes. Each square separates into two one-dimensional passes. Clamping
-    // out-of-bounds samples repeats the edge, so visiting it once is sufficient.
+    // Dilation and erosion each depend on two columns in either direction.
+    // Evaluate the intermediate 20x20 field before cropping to this chunk.
     static int[] closeHeights(int[][] neighbors, int missing) {
         int[] heights = neighbors[4];
-        int[] scratch = new int[256], closed = new int[256];
-        window(heights, scratch, 1, true);
-        window(scratch, closed, 16, true);
-        window(closed, scratch, 1, false);
-        window(scratch, closed, 16, false);
+        int[] raw = new int[24 * 24];
+        for (int z = -4; z < 20; z++) for (int x = -4; x < 20; x++) {
+            int[] tile = neighbors[4 + (z >> 4) * 3 + (x >> 4)];
+            raw[(z + 4) * 24 + x + 4] = tile == null ? missing : tile[(z & 15) * 16 + (x & 15)];
+        }
+        int[] scratch = new int[24 * 20];
+        int[] closed = new int[256];
+        window(raw, scratch, 24, 24, true, true);
+        window(scratch, raw, 20, 24, false, true);
+        window(raw, scratch, 20, 20, true, false);
+        window(scratch, closed, 16, 20, false, false);
 
         // An open valley axis must remain exterior. Compute the lowest of
         // the four 16-block horizons, including across loaded chunk seams.
@@ -199,17 +204,19 @@ public final class TerrainBoundary {
         return closed;
     }
 
-    private static void window(int[] input, int[] output, int step, boolean maximum) {
-        for (int line = 0; line < 16; line++) {
-            int base = step == 1 ? line * 16 : line;
-            for (int i = 0; i < 16; i++) {
-                int start = base + Math.max(0, i - 2) * step;
-                int end = base + Math.min(15, i + 2) * step;
-                int value = input[start];
-                for (int p = start + step; p <= end; p += step)
-                    value = maximum ? Math.max(value, input[p]) : Math.min(value, input[p]);
-                output[base + i * step] = value;
+    /** Valid five-cell windows, shrinking the selected axis by four. */
+    private static void window(int[] input, int[] output, int width, int height, boolean horizontal, boolean maximum) {
+        int step = horizontal ? 1 : width;
+        int outWidth = horizontal ? width - 4 : width;
+        int outHeight = horizontal ? height : height - 4;
+        for (int z = 0; z < outHeight; z++) for (int x = 0; x < outWidth; x++) {
+            int start = z * width + x;
+            int value = input[start];
+            for (int i = 1; i < 5; i++) {
+                int next = input[start + step * i];
+                value = maximum ? Math.max(value, next) : Math.min(value, next);
             }
+            output[z * outWidth + x] = value;
         }
     }
 

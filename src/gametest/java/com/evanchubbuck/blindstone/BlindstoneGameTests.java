@@ -30,6 +30,22 @@ import net.minecraft.world.level.levelgen.Heightmap;
 /** Actual 26.3 server/codec tests; these do not exercise outgoing interception or connected clients. */
 public final class BlindstoneGameTests {
     @GameTest
+    public void changingTrackingLimitPreservesDeliveredMasks(GameTestHelper helper) {
+        var state = new ViewerState(2, -4, 20);
+        var key = net.minecraft.world.level.ChunkPos.pack(-1, 0);
+        state.track(key);
+        var bits = new java.util.BitSet();
+        bits.set(0);
+        state.markDelivered(state.queue(key, java.util.Map.of(0, SectionVisibility.from(bits))));
+        state.setMaxTrackedChunks(1);
+        helper.assertTrue(!state.track(0L), "Lowered cap must apply immediately");
+        state.setMaxTrackedChunks(2);
+        helper.assertTrue(state.track(0L) && state.delivered(key,0).isRevealed(0,0,0),
+                "Increasing the cap must preserve earlier knowledge");
+        helper.succeed();
+    }
+
+    @GameTest
     public void flatSectionsMatchVanillaColumnsAndFallbackBeforeMutation(GameTestHelper helper) {
         var level = helper.getLevel();
         var factory = level.palettedContainerFactory();

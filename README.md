@@ -76,7 +76,7 @@ The first release uses `mod_version` from `gradle.properties`, currently `0.1.0-
 Combined CI releases include four files. Local Fabric-only packaging omits the plugin.
 
 - `blindstone-<version>+mc26.3.jar`: the platform-independent server mod for Java 25, with matching Fabric/manifest versions and the triggering commit in its manifest.
-- `blindstone-server.jar` goes in `plugins/` on Java 25 Spigot, Paper, Purpur or Folia for Minecraft 26.2 or 26.3. This standalone alternative filters nearby non-player entities in Overworld-type worlds only. **Terrain and ores are fully exposed.**
+- `blindstone-server.jar` goes in `plugins/` on Java 25 Spigot, Paper, Purpur or Folia for Minecraft 26.2 or 26.3. This [standalone plugin](server-plugin/README.md) filters nearby non-player entities in Overworld-type worlds only. **Terrain and ores are fully exposed.**
 - `CHANGELOG.md`: changes since the previous lower-version published ancestor (or full history for the first release), commit/comparison links, installation requirements, and exact source SHA.
 - `SHA256SUMS`: SHA-256 checksums for all included JARs and the changelog.
 
@@ -86,16 +86,19 @@ Publication creates a tag once at the triggering SHA and stages a **draft** rele
 
 No custom signing keys or repository secrets are needed. Enable GitHub Actions and allow the workflow's `GITHUB_TOKEN` to receive `contents: write` for version selection (draft visibility) and publication. All other jobs default to `contents: read`; PR validation uses no release secrets. Repository rules must permit that token to create `v*` tags and GitHub Releases. Private-repository downloads require repository access. Redistribution rights remain reserved pending a license decision.
 
-To test a selected version locally without publishing, set `BLINDSTONE_VERSION` and `GITHUB_SHA` for **all** build/verification commands, for example:
+Run the admission commands only if you explicitly accept the Minecraft EULA for disposable test servers. To select a local version without publishing, set `BLINDSTONE_VERSION` and `GITHUB_SHA` for **all** build/verification commands, for example:
 
 ```sh
 export BLINDSTONE_VERSION=0.1.0-alpha.2
 export GITHUB_SHA="$(git rev-parse HEAD)"
 export GITHUB_REPOSITORY=evan6509/blindstone
-./gradlew --no-daemon clean build runGametest prepareAdmission
+./gradlew --no-daemon clean build prepareAdmission
+python3 scripts/run_isolated_tests.py --compare-jar
+./gradlew -p server-plugin --no-daemon --max-workers=1 clean build
+export INCLUDE_SERVER_PLUGIN=true
 python3 scripts/verify_jar.py
-python3 scripts/test_admission.py
-python3 scripts/test_admission.py --development-denial
+python3 scripts/test_admission.py --accept-eula
+python3 scripts/test_admission.py --accept-eula --development-denial
 python3 scripts/release_assets.py package
 python3 scripts/release_assets.py verify build/release
 ```

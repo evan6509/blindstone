@@ -28,6 +28,9 @@ public record BlindstoneConfig(int schemaVersion, List<String> dimensions, int p
         if (ore == null || netherOre == null) throw invalid("ore is required");
         if (replacements == null || budgets == null) throw invalid("replacements and budgets are required");
         range("revealRangeBlocks", revealRangeBlocks, 4, 16);
+        int required = com.evanchubbuck.blindstone.visibility.VisibilityEvaluator.snapshotBlockBound(revealRangeBlocks);
+        if (budgets.maxSnapshotBlocksPerJob() < required)
+            throw invalid("maxSnapshotBlocksPerJob must be at least " + required + " for revealRangeBlocks=" + revealRangeBlocks);
         range("refreshIntervalTicks", refreshIntervalTicks, 1, 20);
         if (movementSafetyRadiusBlocks != 0.0625)
             throw invalid("movementSafetyRadiusBlocks must be exactly 0.0625 for the tested expanded-body envelope");

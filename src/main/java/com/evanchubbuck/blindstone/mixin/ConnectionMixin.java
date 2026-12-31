@@ -12,6 +12,7 @@ import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.common.ClientboundDisconnectPacket;
 import net.minecraft.network.protocol.common.ClientboundKeepAlivePacket;
 import net.minecraft.network.protocol.common.ClientboundPingPacket;
+import net.minecraft.network.protocol.ping.ClientboundPongResponsePacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerChatPacket;
 import net.minecraft.network.protocol.game.ClientboundSystemChatPacket;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
@@ -75,7 +76,8 @@ public abstract class ConnectionMixin implements com.evanchubbuck.blindstone.run
 
     private static boolean transportSafe(Packet<?> packet) {
         return packet instanceof ClientboundDisconnectPacket || packet instanceof ClientboundKeepAlivePacket
-                || packet instanceof ClientboundPingPacket || packet instanceof ClientboundSystemChatPacket
+                || packet instanceof ClientboundPingPacket || packet instanceof ClientboundPongResponsePacket
+                || packet instanceof ClientboundSystemChatPacket
                 || packet instanceof ClientboundPlayerChatPacket;
     }
 

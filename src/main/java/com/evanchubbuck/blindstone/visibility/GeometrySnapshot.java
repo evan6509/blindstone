@@ -145,7 +145,7 @@ public final class GeometrySnapshot {
                 || state.getBlock() instanceof StainedGlassPaneBlock || state.is(Blocks.GLASS_PANE);
     }
 
-    private static boolean canAnimateAcrossCells(BlockState state) {
+    public static boolean canAnimateAcrossCells(BlockState state) {
         return state.getBlock() instanceof AbstractChestBlock<?> || state.getBlock() instanceof ShulkerBoxBlock
                 || state.is(Blocks.MOVING_PISTON);
     }

@@ -13,6 +13,7 @@ import java.util.Map;
 import java.util.Set;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
+import net.minecraft.core.particles.BlockParticleOption;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.core.particles.ExplosionParticleInfo;
 import net.minecraft.network.FriendlyByteBuf;
@@ -36,6 +37,9 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.PositionPath;
 import net.minecraft.world.entity.PositionMoveRotation;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.LevelEvent;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.phys.Vec3;
@@ -53,6 +57,12 @@ public final class PacketFilter {
         ServerLevel level();
         ConcealmentPolicy policy();
         boolean isAuthorized(BlockPos pos);
+        /** Independent viewer knowledge. A currently public cell alone is insufficient. */
+        default boolean discovered(BlockPos pos) {
+            var mask = masks(ChunkPos.containing(pos)).get(pos.getY() >> 4);
+            return mask != null && mask.isRevealed(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15);
+        }
+        default boolean deferred() { return false; }
         /** Only a nearby prediction correction needs a hidden position on the wire. */
         default boolean needsCorrection(BlockPos pos) { return false; }
         default void observed(Packet<?> packet, boolean filtered) { }
@@ -114,6 +124,7 @@ public final class PacketFilter {
             ClientboundTickingStatePacket.class,
             net.minecraft.network.protocol.common.ClientboundKeepAlivePacket.class,
             net.minecraft.network.protocol.common.ClientboundPingPacket.class,
+            net.minecraft.network.protocol.ping.ClientboundPongResponsePacket.class,
             net.minecraft.network.protocol.common.ClientboundDisconnectPacket.class,
             // Identifier-only player shader state, including the empty ordinary-placement state.
             ClientboundPostEffectsPacket.class,
@@ -151,21 +162,40 @@ public final class PacketFilter {
         if (packet instanceof ClientboundBlockUpdatePacket update) {
             boolean visible = authorized(context, update.getPos());
             if (!visible && !context.needsCorrection(update.getPos())) return null;
-            return new ClientboundBlockUpdatePacket(update.getPos().immutable(), visible
-                    ? update.getBlockState() : context.policy().replacement(update.getPos().getY()));
+            var state = visible ? currentUpdate(context, update.getPos(), update.getBlockState())
+                    : context.policy().replacement(update.getPos().getY());
+            return state == null ? null : new ClientboundBlockUpdatePacket(update.getPos().immutable(), state);
         }
         if (packet instanceof ClientboundSectionBlocksUpdatePacket update) return section(update, context);
-        if (packet instanceof ClientboundBlockEntityDataPacket update) return authorized(context, update.getPos()) ? packet : null;
-        if (packet instanceof ClientboundBlockEventPacket event) return authorized(context, event.getPos()) ? packet : null;
-        if (packet instanceof ClientboundAddTransientBlockPacket event) return authorized(context, event.getPos()) ? packet : null;
+        if (packet instanceof ClientboundBlockEntityDataPacket update) {
+            var pos = update.getPos();
+            if (!authorized(context, pos)) return null;
+            if (!context.deferred()) return packet;
+            var chunk = context.level().getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+            var entity = chunk == null ? null : chunk.getBlockEntities().get(pos);
+            return entity == null ? null : entity.getUpdatePacket();
+        }
+        if (packet instanceof ClientboundBlockEventPacket event)
+            return allowsBlockEffect(context, event.getPos(), event.getBlock().defaultBlockState()) ? packet : null;
+        if (packet instanceof ClientboundAddTransientBlockPacket event)
+            return allowsBlockEffect(context, event.getPos(), event.getBlockState()) ? packet : null;
         if (packet instanceof ClientboundBlockDestructionPacket event) {
             return authorized(context, event.getPos()) && context.isEntityVisible(event.getId()) ? packet : null;
         }
-        if (packet instanceof ClientboundLevelEventPacket event) return authorized(context, event.getPos()) ? packet : null;
+        if (packet instanceof ClientboundLevelEventPacket event) {
+            return switch (event.getType()) {
+                case LevelEvent.PARTICLES_AND_SOUND_DESTROY_BLOCK, LevelEvent.PARTICLES_DESTROY_BLOCK,
+                        LevelEvent.PARTICLES_AND_SOUND_BRUSH_BLOCK_COMPLETE ->
+                        allowsBlockEffect(context, event.getPos(), Block.stateById(event.getData())) ? packet : null;
+                default -> authorized(context, event.getPos()) ? packet : null;
+            };
+        }
         if (packet instanceof ClientboundOpenSignEditorPacket sign) return authorized(context, sign.pos()) ? packet : null;
         if (packet instanceof ClientboundLevelParticlesPacket particles) {
-            return authorized(context, BlockPos.containing(particles.x(), particles.y(), particles.z()))
-                    && EntityPolicy.particle(particles.particle(), context) != null ? packet : null;
+            var pos = BlockPos.containing(particles.x(), particles.y(), particles.z());
+            if (particles.particle() instanceof BlockParticleOption block && !allowsBlockEffect(context, pos, block.getState()))
+                return null;
+            return authorized(context, pos) && EntityPolicy.particle(particles.particle(), context) != null ? packet : null;
         }
         if (packet instanceof ClientboundExplodePacket explosion) return explosion(explosion, context);
         if (packet instanceof ClientboundSoundEntityPacket sound) {
@@ -288,6 +318,25 @@ public final class PacketFilter {
         return !context.policy().protects(context.level(), pos) || context.isAuthorized(pos);
     }
 
+    // A break effect can still name an ore after the block has become public air.
+    // A delayed event can also predate a change to the terrain boundary. In either
+    // case require independent discovery, even if the current coordinate is public.
+    private static boolean allowsBlockEffect(Context context, BlockPos pos, BlockState historical) {
+        var policy = context.policy();
+        if (policy.protects(pos.getY()) && (policy.ores().hides(historical, pos.getY())
+                || context.deferred() && policy.terrainEnabled())) return context.discovered(pos);
+        return authorized(context, pos);
+    }
+
+    // Never pair today's public coordinate with yesterday's protected state.
+    // Read only loaded chunks. Immediate non-ore corrections may be packet-specific.
+    private static @Nullable BlockState currentUpdate(Context context,
+            BlockPos pos, BlockState supplied) {
+        if (!context.deferred() && !context.policy().ores().hides(supplied, pos.getY())) return supplied;
+        var chunk = context.level().getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+        return chunk == null ? null : chunk.getBlockState(pos);
+    }
+
     private static Packet<?> section(ClientboundSectionBlocksUpdatePacket input, Context context) {
         var changes = new ShortOpenHashSet();
         var output = new LevelChunkSection(context.level().palettedContainerFactory());
@@ -298,21 +347,26 @@ public final class PacketFilter {
             section[0] = current;
             boolean visible = authorized(context, pos);
             if (!visible && !context.needsCorrection(pos)) return;
+            var safe = visible ? currentUpdate(context, pos, state) : context.policy().replacement(pos.getY());
+            if (safe == null) return;
             changes.add(SectionPos.sectionRelativePos(pos));
-            output.setBlockState(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15,
-                    visible ? state : context.policy().replacement(pos.getY()));
+            output.setBlockState(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15, safe);
         });
         return changes.isEmpty() ? null : new ClientboundSectionBlocksUpdatePacket(section[0], changes, output);
     }
 
     private static Packet<?> explosion(ClientboundExplodePacket source, Context context) {
-        boolean visible = authorized(context, BlockPos.containing(source.center()));
+        var center = BlockPos.containing(source.center());
+        boolean visible = authorized(context, center);
         var centerParticle = visible ? EntityPolicy.particle(source.explosionParticle(), context) : null;
+        if (centerParticle instanceof BlockParticleOption block && !allowsBlockEffect(context, center, block.getState()))
+            centerParticle = null;
         boolean fullFootprint = visible && explosionFootprintAuthorized(source, context);
         var particles = WeightedList.<ExplosionParticleInfo>builder();
         if (fullFootprint) for (var weighted : source.blockParticles().unwrap()) {
-            if (EntityPolicy.particle(weighted.value().particle(), context) != null)
-                particles.add(weighted.value(), weighted.weight());
+            var option = EntityPolicy.particle(weighted.value().particle(), context);
+            if (option != null && (!(option instanceof BlockParticleOption block)
+                    || allowsBlockEffect(context, center, block.getState()))) particles.add(weighted.value(), weighted.weight());
         }
         var safe = new ClientboundExplodePacket(visible ? source.center() : context.viewerPosition(), visible ? source.radius() : 0,
                 fullFootprint ? source.blockCount() : 0, source.playerKnockback(),
@@ -327,12 +381,24 @@ public final class PacketFilter {
     private static boolean explosionFootprintAuthorized(ClientboundExplodePacket source, Context context) {
         double radius = source.radius();
         if (!Double.isFinite(radius) || radius < 0 || radius > 7) return false;
-        int minX = (int) Math.floor(source.center().x() - radius), maxX = (int) Math.floor(source.center().x() + radius);
-        int minY = (int) Math.floor(source.center().y() - radius), maxY = (int) Math.floor(source.center().y() + radius);
-        int minZ = (int) Math.floor(source.center().z() - radius), maxZ = (int) Math.floor(source.center().z() + radius);
+        // Each vanilla ray starts with <= 1.3 * radius, loses at least 0.225 per
+        // 0.3-block step, and may sample a final cell near the end of that step.
+        double reach = radius * 1.75 + 0.3;
+        int minX = (int) Math.floor(source.center().x() - reach), maxX = (int) Math.floor(source.center().x() + reach);
+        int minY = (int) Math.floor(source.center().y() - reach), maxY = (int) Math.floor(source.center().y() + reach);
+        int minZ = (int) Math.floor(source.center().z() - reach), maxZ = (int) Math.floor(source.center().z() + reach);
         if ((long) (maxX - minX + 1) * (maxY - minY + 1) * (maxZ - minZ + 1) > 4096) return false;
-        for (int y = minY; y <= maxY; y++) for (int z = minZ; z <= maxZ; z++) for (int x = minX; x <= maxX; x++)
-            if (!authorized(context, new BlockPos(x, y, z))) return false;
+        var policy = context.policy();
+        var pos = new BlockPos.MutableBlockPos();
+        for (int y = minY; y <= maxY; y++) {
+            // A delayed count was computed before the blast changed the public boundary.
+            boolean historical = context.deferred() && policy.protects(y) && (policy.terrainEnabled()
+                    || y < policy.ores().maxBlockHeight() && !policy.ores().targets().isEmpty());
+            for (int z = minZ; z <= maxZ; z++) for (int x = minX; x <= maxX; x++) {
+                pos.set(x, y, z);
+                if (historical ? !context.discovered(pos) : !authorized(context, pos)) return false;
+            }
+        }
         return true;
     }
 

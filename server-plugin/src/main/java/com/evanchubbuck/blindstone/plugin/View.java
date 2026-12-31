@@ -59,7 +59,9 @@ final class View {
         if (range < 8) range = 0;
 
         // Reserve part of the budget for rediscovery, even if the local list is crowded.
-        RuntimeException failure = null;
+        // Finish the bounded pass before reporting a target failure to the session's
+        // rate-limited logger. A failed release retains ownership for the next pass.
+        RuntimeException firstFailure = null;
         int reviews = Math.min(REVIEWS, hidden.size());
         for (int i = 0; i < reviews && !hidden.isEmpty(); i++) {
             if (revision != started || !current.getAsBoolean()) return;
@@ -72,13 +74,13 @@ final class View {
             hidden.putLast(entry.getKey(), entry.getValue());
             try {
                 if (platform.owns(entity)) evaluate(entity, entry.getKey(), origin, range);
-            } catch (RuntimeException error) {
-                failure = error;
+            } catch (RuntimeException failure) {
+                if (firstFailure == null) firstFailure = failure;
             }
         }
         if (revision != started || !current.getAsBoolean()) return;
         if (range == 0) {
-            if (failure != null) throw failure;
+            if (firstFailure != null) throw firstFailure;
             return;
         }
         List<Entity> nearby = viewer.getNearbyEntities(range, range, range);
@@ -93,12 +95,11 @@ final class View {
                 var previous = hidden.get(id);
                 if (previous != null && previous.get() == entity) continue;
                 evaluate(entity, id, origin, range);
-            } catch (RuntimeException error) {
-                failure = error;
+            } catch (RuntimeException failure) {
+                if (firstFailure == null) firstFailure = failure;
             }
         }
-        // Report once per pass to the session's rate-limited logger.
-        if (failure != null) throw failure;
+        if (firstFailure != null) throw firstFailure;
     }
 
     private static boolean candidate(Entity target) {

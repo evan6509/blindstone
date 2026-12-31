@@ -137,6 +137,8 @@ jobs:
             build/isolated/*/gametest/logs/latest.log
             build/isolated/*/gametest/guard-*/guard.log
             build/reports/
+            server-plugin/build/test-results/
+            server-plugin/build/reports/tests/
             build/admission/*/result.json
             build/admission/*/server.log
           if-no-files-found: ignore

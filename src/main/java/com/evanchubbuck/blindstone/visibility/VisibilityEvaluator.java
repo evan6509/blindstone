@@ -268,6 +268,7 @@ public final class VisibilityEvaluator {
         private final Map<Long, Map<Integer, BitSet>> completedBits = new HashMap<>();
         private final boolean safetyComplete;
         private boolean unavailable;
+        private boolean publishedNear;
         private int cameraOffset;
         private int cameraCorner;
         private double cameraDistance = CAMERA_DISTANCE;
@@ -321,8 +322,8 @@ public final class VisibilityEvaluator {
         public boolean intersectsChanged(ChunkPos chunk) { return geometry.intersectsChanged(chunk); }
         public List<Vec3> cameraOrigins() { return List.copyOf(origins); }
 
-        /** One resumable runtime refresh slice. Body safety is delivered separately;
-         * defer immutable mask copies until runtime can publish the completed job. */
+        /** Publish a near-field checkpoint before a moving viewer needs to rebase.
+         * The final cumulative result still contains every completed ray. */
         public Result stepRefresh(int maxRayWork, java.util.function.BooleanSupplier hasTime) {
             return stepWithTime(32768, Math.min(16384, maxRayWork), hasTime, true);
         }
@@ -336,13 +337,11 @@ public final class VisibilityEvaluator {
             return stepWithTime(maxCandidates, maxRayWork, () -> true, false);
         }
 
-        private Result stepWithTime(int maxCandidates, int maxRayWork, java.util.function.BooleanSupplier hasTime, boolean completionOnly) {
+        private Result stepWithTime(int maxCandidates, int maxRayWork, java.util.function.BooleanSupplier hasTime, boolean refresh) {
             if (maxCandidates < 1 || maxCandidates > 100_000 || maxRayWork < 1 || maxRayWork > 20_000_000)
                 throw new IllegalArgumentException("Visibility budgets outside fixed bounds");
             Budget budget = new Budget(maxRayWork, hasTime);
             // Keep only completed clear rays (and explicit body safety) across yields.
-            // Runtime publishes this immutable result when the job finishes, avoiding
-            // repeated lighting rebuilds for intermediate slices of the same job.
             var bits = completedBits;
             // Admit every explicit camera only after all nine clearance rays have completed.
             while (cameraOffset < CAMERA_OFFSETS.length && hasTime.getAsBoolean()) {
@@ -365,6 +364,7 @@ public final class VisibilityEvaluator {
                 } else if (++cameraCorner == 9) { origins.add(camera); nextCamera(); }
             }
             int checked = 0;
+            boolean newSight = false;
             while (cameraOffset == CAMERA_OFFSETS.length && candidate < candidates.size() && checked < maxCandidates && hasTime.getAsBoolean()) {
                 BlockPos pos = candidates.get(candidate);
                 if (geometry.cell(pos) == null) {
@@ -385,7 +385,7 @@ public final class VisibilityEvaluator {
                 if (status == Ray.EXHAUSTED) break;
                 ray = null;
                 if (status == Ray.CLEAR) {
-                    reveal(bits, pos);
+                    newSight |= reveal(bits, pos);
                     candidate++;
                     checked++;
                     origin = sample = 0;
@@ -399,7 +399,12 @@ public final class VisibilityEvaluator {
                 }
             }
             unavailable |= budget.unavailable;
-            return result(geometry, completionOnly && !done() ? Map.of() : bits,
+            // Candidates are ordered by distance. Snapshot once at the first
+            // productive slice, then on completion, so slow hosts do not restart
+            // lighting for each ray. An incomplete camera or ray never adds a bit.
+            boolean checkpoint = refresh && !publishedNear && newSight;
+            if (checkpoint) publishedNear = true;
+            return result(geometry, refresh && !done() && !checkpoint ? Map.of() : bits,
                     done() && !unavailable && safetyComplete, safetyComplete, checked, budget.used);
         }
 
@@ -555,10 +560,13 @@ public final class VisibilityEvaluator {
         return new SafetyBounds(min, max, (int) (sx * sy * sz));
     }
 
-    private static void reveal(Map<Long, Map<Integer, BitSet>> bits, BlockPos pos) {
-        bits.computeIfAbsent(ChunkPos.pack(pos.getX() >> 4, pos.getZ() >> 4), ignored -> new HashMap<>())
-                .computeIfAbsent(pos.getY() >> 4, ignored -> new BitSet(SectionVisibility.BLOCK_COUNT))
-                .set(SectionVisibility.index(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15));
+    private static boolean reveal(Map<Long, Map<Integer, BitSet>> bits, BlockPos pos) {
+        var section = bits.computeIfAbsent(ChunkPos.pack(pos.getX() >> 4, pos.getZ() >> 4), ignored -> new HashMap<>())
+                .computeIfAbsent(pos.getY() >> 4, ignored -> new BitSet(SectionVisibility.BLOCK_COUNT));
+        int index = SectionVisibility.index(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15);
+        if (section.get(index)) return false;
+        section.set(index);
+        return true;
     }
 
     private static void checkRange(int range) {
