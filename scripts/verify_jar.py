@@ -38,7 +38,7 @@ def verify(directory="build/libs", version=None, commit=None):
         mixins = json.loads(archive.read("blindstone.mixins.json"))
         require(mixins["required"] and mixins["injectors"]["defaultRequire"] == 1, "Admission hook must be mandatory")
         require("PlayerListMixin" in mixins["mixins"], "Missing admission hook")
-        for hook in ["ConnectionMixin", "ChunkMapMixin", "TrackedEntityAccess", "TrackedEntityMixin", "LevelChunkMixin", "ServerCommonListenerAccess", "PlayerChunkSenderMixin", "HookReadinessMixin", "CommandSourceAccess"]:
+        for hook in ["MinecraftServerMixin", "MiningAcknowledgementMixin", "ConnectionMixin", "ChunkMapMixin", "LightEngineMixin", "PlayerTicketTrackerMixin", "DedicatedServerMixin", "ServerWaitAccess", "ChunkCacheAccess", "ChunkGeneratorMixin", "FlatLevelSourceMixin", "BlenderCacheAccess", "IOWorkerMixin", "SectionStorageMixin", "RegionFileAccess", "TrackedEntityAccess", "TrackedEntityMixin", "LevelChunkMixin", "ChunkBiomesMixin", "ServerCommonListenerAccess", "PlayerChunkSenderMixin", "HookReadinessMixin", "CommandSourceAccess"]:
             require(hook in mixins["mixins"], f"Missing mandatory alpha hook: {hook}")
         for hook in mixins["mixins"]:
             bytecode = archive.read(mixins["package"].replace(".", "/") + "/" + hook + ".class")

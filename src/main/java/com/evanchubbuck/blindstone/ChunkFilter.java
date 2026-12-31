@@ -18,12 +18,17 @@ public final class ChunkFilter {
     private record EntityTag(net.minecraft.world.level.block.entity.BlockEntityType<?> type,net.minecraft.nbt.CompoundTag tag) { }
     private record ViewKey(ConcealmentPolicy policy,Map<Integer,SectionVisibility> masks,
             Map<net.minecraft.core.BlockPos,EntityTag> entities) { }
-    private record Cached(ViewKey key,ClientboundLevelChunkPacketData data) { }
+    private record Cached(ViewKey key,ClientboundLevelChunkPacketData data,int bytes) { }
     // Weak terrain identities, one immutable view per chunk, with a global encoded-byte cap.
     private static final java.util.WeakHashMap<LevelChunk,Cached> CACHE=new java.util.WeakHashMap<>();
     private static final int CACHE_LIMIT=16*1024*1024;
     private static long cacheBytes;
-    public static void invalidate(LevelChunk chunk) { CACHE.remove(chunk); }
+    public static void invalidate(LevelChunk chunk) {
+        var old = CACHE.remove(chunk);
+        if (old != null) cacheBytes -= old.bytes();
+    }
+
+    public static void clear() { CACHE.clear(); cacheBytes = 0; }
 
 
     public static ClientboundLevelChunkPacketData snapshotCached(LevelChunk real, ConcealmentPolicy policy,
@@ -54,8 +59,13 @@ public final class ChunkFilter {
                 bytes=(int)Math.min(Integer.MAX_VALUE,tagged);
             }
             if(bytes>CACHE_LIMIT) return data;
-            if(cacheBytes+bytes>CACHE_LIMIT) {CACHE.clear();cacheBytes=0;}
-            CACHE.put(real,new Cached(cacheKey,data));cacheBytes+=bytes;
+            invalidate(real);
+            if (cacheBytes + bytes > CACHE_LIMIT) {
+                // Weak keys may have expired since the last insertion.
+                cacheBytes = CACHE.values().stream().mapToLong(Cached::bytes).sum();
+                if (cacheBytes + bytes > CACHE_LIMIT) clear();
+            }
+            CACHE.put(real,new Cached(cacheKey,data,bytes));cacheBytes+=bytes;
         }
         return data;
     }

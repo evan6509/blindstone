@@ -23,7 +23,19 @@ final class Sessions {
         var session = new Session(player);
         var old = active.put(session.id, session);
         if (old != null) old.close();
-        session.cancel = platform.repeat(player, session::scan, session::retire);
+        try {
+            try {
+                session.schedule();
+            } catch (RuntimeException failure) {
+                if (!session.current() || !platform.owns(player) || !player.isOnline()) throw failure;
+                platform.plugin.getLogger().log(Level.WARNING, "Retrying entity scan registration once", failure);
+                session.schedule();
+            }
+        } catch (RuntimeException failure) {
+            session.retire();
+            platform.plugin.getLogger().log(Level.WARNING, "Could not schedule entity scans", failure);
+            return;
+        }
         if (!session.current()) {
             session.retire();
             session.cancel.run();
@@ -65,6 +77,12 @@ final class Sessions {
             this.player = player;
             id = player.getUniqueId();
             view = new View(platform, player, this::current);
+        }
+
+        void schedule() {
+            var task = platform.repeat(player, this::scan, this::retire);
+            if (task == null) retire();
+            else cancel = task;
         }
 
         boolean current() { return !stopped && active.get(id) == this; }

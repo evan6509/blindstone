@@ -73,11 +73,12 @@ No release assets are currently published. The configured release path publishes
 
 The first release uses `mod_version` from `gradle.properties`, currently `0.1.0-alpha.1`. Subsequent releases advance the highest reserved version: `0.1.0-alpha.2`, `0.1.0-alpha.3`, and so on. Tags and all releases, including drafts and prereleases across every API page, reserve numbers. The supported scheme is `MAJOR.MINOR.PATCH`, optionally followed by `-alpha.N`, `-beta.N`, or `-rc.N`. Prerelease counters advance within their channel; stable releases advance the patch. Raising the checked-in baseline above all history starts that new version/channel. Old source versions never reset history.
 
-The configured release asset set is exactly:
+Combined CI releases include four files. Local Fabric-only packaging omits the plugin.
 
 - `blindstone-<version>+mc26.3.jar`: the platform-independent server mod for Java 25, with matching Fabric/manifest versions and the triggering commit in its manifest.
+- `blindstone-server.jar` goes in `plugins/` on Java 25 Spigot, Paper, Purpur or Folia for Minecraft 26.2 or 26.3. This standalone alternative filters nearby non-player entities in Overworld-type worlds only. **Terrain and ores are fully exposed.**
 - `CHANGELOG.md`: changes since the previous lower-version published ancestor (or full history for the first release), commit/comparison links, installation requirements, and exact source SHA.
-- `SHA256SUMS`: SHA-256 checksums for the JAR and changelog.
+- `SHA256SUMS`: SHA-256 checksums for all included JARs and the changelog.
 
 Fabric Loader and Fabric API remain separate installation requirements. Source/intermediate JARs, test code, server worlds, and credentials are excluded. Alpha/beta/rc releases are marked **Prerelease** and never marked Latest. A stable release can become Latest only when its SHA is still the head of `main` and no higher version is already published. Use the releases listing to find alpha downloads; GitHub's Latest link excludes prereleases.
 

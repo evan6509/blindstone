@@ -8,7 +8,13 @@ import java.util.Set;
 public final class ViewerState {
     public enum Phase { UNTRACKED, CONCEALED, REVEAL_QUEUED, REVEALED }
 
-    private final int maxChunks;
+    private int maxChunks;
+
+    public void resize(int limit) {
+        if (limit < 1 || limit > 4096 || limit < chunks.size())
+            throw new IllegalArgumentException("Invalid tracking capacity");
+        maxChunks = limit;
+    }
     private final int minSection;
     private final int maxSection;
     private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<TrackedChunk> chunks = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
@@ -23,10 +29,29 @@ public final class ViewerState {
         this.maxSection = maxSection;
     }
 
+    // Conservative bounds over actual tracking, including old chunks after a teleport.
+    // Removing an edge can leave a wider box, never an incorrect exclusion.
+    private int minX, maxX, minZ, maxZ;
+
+    public boolean mayTrackNear(int x, int z, int radius) {
+        return !chunks.isEmpty() && (long)x + radius >= minX && (long)x - radius <= maxX
+                && (long)z + radius >= minZ && (long)z - radius <= maxZ;
+    }
+
     /** Saturation refuses tracking; callers must defer safely or disconnect, never send real data. */
     public boolean track(long chunk) {
         if (chunks.containsKey(chunk)) return true;
         if (chunks.size() == maxChunks) return false;
+        int x = net.minecraft.world.level.ChunkPos.getX(chunk), z = net.minecraft.world.level.ChunkPos.getZ(chunk);
+        if (chunks.isEmpty()) {
+            minX = maxX = x;
+            minZ = maxZ = z;
+        } else {
+            minX = Math.min(minX, x);
+            maxX = Math.max(maxX, x);
+            minZ = Math.min(minZ, z);
+            maxZ = Math.max(maxZ, z);
+        }
         chunks.put(chunk, new TrackedChunk());
         return true;
     }
@@ -65,9 +90,13 @@ public final class ViewerState {
     /** Call only after successful coherent delivery; queuing does not authorize normal updates. */
     public boolean markDelivered(RevealPlan plan) {
         if (!isCurrent(plan)) return false;
-        plan.sections.forEach((y, mask) -> {
-            if (mask.count() != 0) plan.owner.sent.merge(y, mask, SectionVisibility::union);
-        });
+        if (!plan.sections.isEmpty()) {
+            var updated = new HashMap<>(plan.owner.sent);
+            plan.sections.forEach((y, mask) -> {
+                if (mask.count() != 0) updated.merge(y, mask, SectionVisibility::union);
+            });
+            plan.owner.sent = Map.copyOf(updated);
+        }
         plan.owner.pending = null;
         return true;
     }
@@ -86,13 +115,37 @@ public final class ViewerState {
     /** Disconnect, dimension change, teleport, respawn, and accepted config changes invalidate all work. */
     public void reset() { chunks.clear(); }
 
+    /** Revoke every authorization on a position correction without rebuilding
+     * the tracking table. The caller may prune this independent resend set. */
+    public Set<Long> reconcealTracked() {
+        var refresh = new it.unimi.dsi.fastutil.longs.LongOpenHashSet(chunks.size());
+        minX = minZ = Integer.MAX_VALUE;
+        maxX = maxZ = Integer.MIN_VALUE;
+        var entries = chunks.long2ObjectEntrySet().fastIterator();
+        while (entries.hasNext()) {
+            var entry = entries.next();
+            long key = entry.getLongKey();
+            int x = net.minecraft.world.level.ChunkPos.getX(key), z = net.minecraft.world.level.ChunkPos.getZ(key);
+            minX = Math.min(minX, x);
+            maxX = Math.max(maxX, x);
+            minZ = Math.min(minZ, z);
+            maxZ = Math.max(maxZ, z);
+            var tracked = entry.getValue();
+            tracked.revision++;
+            tracked.pending = null;
+            tracked.sent = Map.of();
+            refresh.add(key);
+        }
+        return refresh;
+    }
+
     public int trackedCount() { return chunks.size(); }
 
     public Set<Long> trackedChunks() { return Set.copyOf(chunks.keySet()); }
 
     public Map<Integer, SectionVisibility> deliveredSections(long chunk) {
         TrackedChunk tracked = chunks.get(chunk);
-        return tracked == null ? Map.of() : Map.copyOf(tracked.sent);
+        return tracked == null ? Map.of() : tracked.sent;
     }
 
     public long pendingCount() { return chunks.values().stream().filter(c -> c.pending != null).count(); }
@@ -117,6 +170,6 @@ public final class ViewerState {
     private static final class TrackedChunk {
         private long revision;
         private RevealPlan pending;
-        private final Map<Integer, SectionVisibility> sent = new HashMap<>();
+        private Map<Integer, SectionVisibility> sent = Map.of();
     }
 }

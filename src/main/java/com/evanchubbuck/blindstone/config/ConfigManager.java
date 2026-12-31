@@ -49,8 +49,28 @@ public final class ConfigManager {
     private EffectiveConfig read(ServerLevel overworld) throws IOException {
         if (Files.size(file) > 65536) throw new IllegalArgumentException("Invalid Blindstone configuration: file exceeds 64 KiB");
         var settings = ConfigCodec.decode(Files.readString(file, StandardCharsets.UTF_8));
-        settings.netherOre().resolve(); // Validate both worlds before any publication.
-        return settings.forWorldBounds(overworld.getMinY(), overworld.getMinY() + overworld.getHeight());
+        return resolve(overworld, settings);
+    }
+
+    public EffectiveConfig refreshTags(ServerLevel overworld) {
+        checkThread(overworld);
+        var candidate = resolve(overworld, current().settings());
+        current = candidate;
+        generation++;
+        return candidate;
+    }
+
+    private static EffectiveConfig resolve(ServerLevel overworld, BlindstoneConfig settings) {
+        var effective = settings.forWorldBounds(overworld.getMinY(), overworld.getMinY() + overworld.getHeight());
+        var nether = overworld.getServer().getLevel(net.minecraft.world.level.Level.NETHER);
+        if (nether == null) {
+            settings.netherOre().resolve();
+            return effective;
+        }
+        var policy = settings.policyFor(nether);
+        if (settings.budgets().maxMaskBytes() < (policy.maxY() - policy.minY()) / 16L * 1024)
+            throw new IllegalArgumentException("maxMaskBytes cannot hold one Nether chunk's delivered and pending masks");
+        return new EffectiveConfig(settings, effective.policy(), effective.maskBytesPerTrackedChunk(), policy);
     }
 
     private void saveDefaultsAtomically() throws IOException {

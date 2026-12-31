@@ -59,6 +59,7 @@ final class View {
         if (range < 8) range = 0;
 
         // Reserve part of the budget for rediscovery, even if the local list is crowded.
+        RuntimeException failure = null;
         int reviews = Math.min(REVIEWS, hidden.size());
         for (int i = 0; i < reviews && !hidden.isEmpty(); i++) {
             if (revision != started || !current.getAsBoolean()) return;
@@ -69,21 +70,35 @@ final class View {
                 continue;
             }
             hidden.putLast(entry.getKey(), entry.getValue());
-            if (platform.owns(entity)) evaluate(entity, entry.getKey(), origin, range);
+            try {
+                if (platform.owns(entity)) evaluate(entity, entry.getKey(), origin, range);
+            } catch (RuntimeException error) {
+                failure = error;
+            }
         }
-        if (range == 0 || revision != started || !current.getAsBoolean()) return;
+        if (revision != started || !current.getAsBoolean()) return;
+        if (range == 0) {
+            if (failure != null) throw failure;
+            return;
+        }
         List<Entity> nearby = viewer.getNearbyEntities(range, range, range);
         int count = Math.min(CANDIDATES, nearby.size());
         for (int i = 0; i < count; i++) {
             if (revision != started || !current.getAsBoolean()) return;
             if (cursor >= nearby.size()) cursor = 0;
             var entity = nearby.get(cursor++);
-            if (!candidate(entity) || !platform.owns(entity)) continue;
-            UUID id = entity.getUniqueId();
-            var previous = hidden.get(id);
-            if (previous != null && previous.get() == entity) continue;
-            evaluate(entity, id, origin, range);
+            try {
+                if (!candidate(entity) || !platform.owns(entity)) continue;
+                UUID id = entity.getUniqueId();
+                var previous = hidden.get(id);
+                if (previous != null && previous.get() == entity) continue;
+                evaluate(entity, id, origin, range);
+            } catch (RuntimeException error) {
+                failure = error;
+            }
         }
+        // Report once per pass to the session's rate-limited logger.
+        if (failure != null) throw failure;
     }
 
     private static boolean candidate(Entity target) {
@@ -118,8 +133,17 @@ final class View {
             if (sightings.size() > LIMIT) sightings.pollFirstEntry();
             release(id, target);
         } else if (pass > sightings.getOrDefault(id, 0L) && (previous != null || hidden.size() < LIMIT)) {
-            if (previous == null || previous.get() != target) hidden.put(id, new WeakReference<>(target));
-            if (shown) viewer.hideEntity(platform.plugin, target);
+            if (!shown) return;
+            // Make ownership visible to reentrant teleport/quit handlers during hideEntity.
+            var claim = new WeakReference<>(target);
+            hidden.put(id, claim);
+            try {
+                viewer.hideEntity(platform.plugin, target);
+            } catch (RuntimeException failure) {
+                if (previous == null) hidden.remove(id, claim);
+                else hidden.replace(id, claim, previous);
+                throw failure;
+            }
         }
     }
 
@@ -142,7 +166,7 @@ final class View {
         try {
             viewer.showEntity(platform.plugin, target);
         } catch (RuntimeException failure) {
-            hidden.put(id, ref);
+            hidden.putIfAbsent(id, ref);
             throw failure;
         }
     }

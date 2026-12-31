@@ -5,13 +5,14 @@ import com.evanchubbuck.blindstone.runtime.BlindstoneRuntime;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
-import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.fabricmc.fabric.api.event.player.PlayerBlockBreakEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerChunkEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.server.level.FullChunkStatus;
+import net.minecraft.server.level.ServerPlayer;
 import com.evanchubbuck.blindstone.mixin.CommandSourceAccess;
 import net.minecraft.commands.arguments.EntityArgument;
 import net.minecraft.network.chat.Component;
@@ -35,10 +36,15 @@ public final class BlindstoneMod implements ModInitializer {
             LoggerFactory.getLogger("blindstone").info(development ? ADMISSION_DENIED
                     : "Blindstone private alpha active: Overworld underground filtering enabled. Player tracking and ordinary audible cues remain available; see the acceptance-test limits.");
         });
-        ServerLifecycleEvents.SERVER_STOPPED.register(BlindstoneRuntime::stop);
-        ServerTickEvents.START_SERVER_TICK.register(server -> {
+        ServerLifecycleEvents.END_DATA_PACK_RELOAD.register((server, resources, success) -> {
             var runtime = BlindstoneRuntime.get(server);
-            if (runtime != null) runtime.beginTick();
+            if (success && runtime != null) runtime.tagsReloaded();
+        });
+        ServerLifecycleEvents.SERVER_STOPPED.register(BlindstoneRuntime::stop);
+        PlayerBlockBreakEvents.AFTER.register((level, player, pos, oldState, blockEntity) -> {
+            if (!(player instanceof ServerPlayer miner) || miner.level() != level) return;
+            var runtime = BlindstoneRuntime.get(miner.level().getServer());
+            if (runtime != null) runtime.afterBlockBreak(miner, pos);
         });
         ServerChunkEvents.CHUNK_LOAD.register((level, chunk, generated) -> {
             var runtime = BlindstoneRuntime.get(level.getServer());

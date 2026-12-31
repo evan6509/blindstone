@@ -97,6 +97,16 @@ public final class FilteredLightGameTests {
             helper.assertTrue(lightAt(staged.result(), false, level, source) == 14
                     && lightAt(staged.result(), false, level, source.east()) == 13,
                     "Authorized torch propagates exact nonzero levels into adjacent cells");
+            var submitted = new java.util.ArrayDeque<Runnable>();
+            var budget = new LightScheduler.MemoryBudget(32 * 1024 * 1024, submitted::addLast);
+            var exact = new LightScheduler(1, 1, budget);
+            helper.assertTrue(exact.request(center, context, 1), "The shaft fits an empty scheduler");
+            exact.step(46 * 46, 1_000_000_000L);
+            helper.assertTrue(submitted.size() == 1 && exact.getReady(center, 1) == null,
+                    "Capture using the last operation submits detached work immediately without publishing");
+            exact.reset();
+            submitted.removeFirst().run();
+            helper.assertTrue(budget.usedBytes() == 0, "Cancelled detached work releases its reservation");
             var workers = new LightScheduler.MemoryBudget(32 * 1024 * 1024, LightScheduler.workers());
             var threaded = new LightScheduler(2, 4, workers);
             try {
@@ -367,6 +377,13 @@ public final class FilteredLightGameTests {
             var skyPos = new BlockPos(chunk.x() * 16 + 8, level.getMaxY(), chunk.z() * 16 + 8);
             helper.assertTrue(lightAt(ready, true, level, skyPos) == level.getBrightness(net.minecraft.world.level.LightLayer.SKY, skyPos),
                     "Safe upper-world sunlight remains ordinary vanilla light");
+            for (int y = level.getMaxY(); y >= 96; y -= 16) {
+                for (int dz = 0; dz < 16; dz++) for (int dx = 0; dx < 16; dx++) {
+                    var sample = new BlockPos(chunk.x()*16+dx, y, chunk.z()*16+dz);
+                    helper.assertTrue(lightAt(ready, true, level, sample) == level.getBrightness(net.minecraft.world.level.LightLayer.SKY, sample),
+                            "Every inherited upper sky plane must match vanilla");
+                }
+            }
             helper.assertTrue(scheduler.lastCompletedCells() == 46 * 46 * 16,
                     "Fully concealed initial chunks solve only the 16-block public boundary band");
             org.slf4j.LoggerFactory.getLogger("blindstone-light-benchmark").info(
@@ -460,7 +477,15 @@ public final class FilteredLightGameTests {
             helper.assertTrue(memory.usedBytes()==once,"Equivalent masks from independent sessions share one bounded job");
             observer.request(chunk,context(level,Set.of()),1);
             helper.assertTrue(memory.usedBytes()>once,"Different private masks allocate independent work");
-            complete(helper,first);complete(helper,same);complete(helper,observer);
+            complete(helper,first);
+            helper.assertTrue(same.getReady(chunk, 8) == null && same.pendingCount() == 1,
+                    "Polling a stale generation must not publish or consume the shared job");
+            helper.assertTrue(same.getReady(chunk, 7) != null && same.pendingCount() == 0,
+                    "The second viewer can use a finished job without another scheduler slice");
+            same.forget(chunk);
+            helper.assertTrue(same.request(chunk, context(level,Set.of(torch,adjacent)), 7)
+                    && same.pendingCount() == 0, "A completed shared result bypasses the work queue");
+            complete(helper,observer);
             helper.assertTrue(first.getReady(chunk,1)==same.getReady(chunk,7),"Identical filtered views share an immutable result");
             helper.assertTrue(lightAt(first.getReady(chunk,1),false,level,torch)==14
                     && lightAt(observer.getReady(chunk,1),false,level,torch)==0,"Shared cache never transfers a private torch to another viewer");
@@ -506,6 +531,29 @@ public final class FilteredLightGameTests {
                 helper.assertTrue(memory.usedBytes() == 0, "Dropped results release their memory");
             }
         } finally { level.setBlock(torch, old, 2); }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void deliveredLightYieldsToAnotherViewer(GameTestHelper helper) {
+        var level = helper.getLevel();
+        var chunk = ChunkPos.containing(helper.absolutePos(BlockPos.ZERO));
+        var context = context(level, Set.of());
+        var memory = new LightScheduler.MemoryBudget(FilteredLight.layout(chunk, context).bytes());
+        var first = new LightScheduler(1, 1, memory);
+        var second = new LightScheduler(1, 1, memory);
+        try {
+            helper.assertTrue(first.request(chunk, context, 1), "First job fits");
+            complete(helper, first);
+            first.delivered(chunk.pack(), 1);
+            first.revise(chunk);
+            helper.assertTrue(second.request(chunk, context, 2), "Delivered cache must yield to another scheduler");
+            helper.assertTrue(first.getReady(chunk, 1) == null, "Evicted generation cannot be published again");
+            complete(helper, second);
+            second.forget(chunk);
+            LightScheduler.invalidateShared(memory, level, chunk);
+            helper.assertTrue(memory.usedBytes() == 0, "Level invalidation reclaims idle results without a viewer");
+        } finally { first.reset(); second.reset(); }
         helper.succeed();
     }
 

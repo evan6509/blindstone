@@ -1,6 +1,7 @@
 package com.evanchubbuck.blindstone;
 
 import com.evanchubbuck.blindstone.runtime.BlindstoneRuntime;
+import com.evanchubbuck.blindstone.runtime.UnloadBudget;
 import com.mojang.authlib.GameProfile;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.util.ArrayList;
@@ -30,11 +31,134 @@ import net.minecraft.server.level.ClientInformation;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.CommonListenerCookie;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.chunk.storage.IOWorker;
+import net.minecraft.world.level.chunk.storage.RegionStorageInfo;
 import net.minecraft.world.level.block.entity.ChestBlockEntity;
 
 /** Exercises the transformed Connection boundary with actual vanilla listener/direct send routes. */
 public final class RuntimeGameTests {
+    @GameTest
+    public void groupedPlayerTicketsAreOrderedAndBounded(GameTestHelper helper) {
+        var updates = new com.evanchubbuck.blindstone.runtime.PlayerTicketUpdates();
+        var server = new java.util.ArrayDeque<Runnable>();
+        var seen = new ArrayList<Integer>();
+        for (int i = 0; i < 517; i++) {
+            int index = i;
+            updates.submit(server::add, () -> {
+                seen.add(index);
+                if (index == 0) updates.submit(server::add, () -> seen.add(517));
+            });
+        }
+        helper.assertTrue(server.size() == 3 && seen.isEmpty(), "Only the owning server applies ticket changes");
+        server.remove().run();
+        helper.assertTrue(seen.size() == 256, "Cap each group at 256 changes");
+        while (!server.isEmpty()) server.remove().run();
+        helper.assertTrue(seen.equals(java.util.stream.IntStream.range(0, 518).boxed().toList()),
+                "Each dispatched update must run once and in order, including reentrant work");
+        helper.succeed();
+    }
+
+    @GameTest
+    public void regionIoResubmissionYieldsAndSurvivesFailures(GameTestHelper helper) {
+        var pool = new java.util.ArrayDeque<Runnable>();
+        var executor = new com.evanchubbuck.blindstone.runtime.RegionIoExecutor(pool::add);
+        var count = new AtomicInteger();
+        Runnable queue = new Runnable() {
+            public void run() {
+                int n = count.incrementAndGet();
+                if (n < 100) executor.execute(this);
+                if (n == 42) throw new IllegalStateException("fixture");
+            }
+        };
+        executor.execute(queue);
+        helper.assertTrue(count.get() == 0, "Initial dispatch must stay asynchronous");
+        boolean failed = false;
+        while (!pool.isEmpty()) {
+            int start = count.get();
+            try {
+                pool.remove().run();
+            } catch (IllegalStateException expected) {
+                if (!"fixture".equals(expected.getMessage())) throw expected;
+                failed = true;
+            }
+            helper.assertTrue(count.get() > start && count.get() - start <= 32, "Each pool turn is bounded");
+        }
+        helper.assertTrue(failed && count.get() == 100, "An exceptional turn must retain its scheduled continuation");
+        helper.succeed();
+    }
+
+    @GameTest
+    public void missingRegionShortcutPreservesLegacyAndBlendingData(GameTestHelper helper) throws Exception {
+        var directory = Files.createTempDirectory("blindstone-blending-");
+        var info = new RegionStorageInfo("test", helper.getLevel().dimension(), "chunk");
+        var constructor = IOWorker.class.getDeclaredConstructor(RegionStorageInfo.class, java.nio.file.Path.class, boolean.class);
+        constructor.setAccessible(true);
+        var legacy = new ChunkPos(-33, 63);
+        var blending = new ChunkPos(-32, 63);
+        try {
+            try (var worker = constructor.newInstance(info, directory, false)) {
+                helper.assertTrue(!worker.isOldChunkAround(new ChunkPos(-1, -1), 1), "An absent region is empty");
+                try (var files = Files.list(directory)) {
+                    helper.assertTrue(files.findAny().isEmpty(), "Checking missing regions must not create files");
+                }
+                var old = new net.minecraft.nbt.CompoundTag();
+                old.putInt("DataVersion", 100);
+                var modern = new net.minecraft.nbt.CompoundTag();
+                modern.putInt("DataVersion", 6000);
+                modern.put("blending_data", new net.minecraft.nbt.CompoundTag());
+                var write = worker.store(legacy, old);
+                helper.assertTrue(worker.isOldChunkAround(legacy, 0), "A submitted legacy write must be visible");
+                write.join();
+                worker.store(blending, modern).join();
+                worker.store(new ChunkPos(-1, 32), old).join();
+                worker.store(new ChunkPos(-11, 43), old).join();
+                var current = new net.minecraft.nbt.CompoundTag();
+                current.putInt("DataVersion", 6000);
+                worker.store(new ChunkPos(-31, 63), current).join();
+            }
+            try (var reopened = constructor.newInstance(info, directory, false)) {
+                helper.assertTrue(reopened.isOldChunkAround(new ChunkPos(-1, 32), 0)
+                        && reopened.isOldChunkAround(new ChunkPos(-11, 43), 0),
+                        "Sparse scans must include the opposite corner and interior of the region");
+                helper.assertTrue(!reopened.isOldChunkAround(new ChunkPos(-11, 44), 0),
+                        "Missing positions in a sparse file stay empty");
+                helper.assertTrue(reopened.isOldChunkAround(legacy, 0), "Legacy data must survive reopening");
+                helper.assertTrue(reopened.isOldChunkAround(blending, 0), "Modern chunks may contain blending data");
+                helper.assertTrue(!reopened.isOldChunkAround(new ChunkPos(-31, 63), 0),
+                        "Adjacent modern terrain must not inherit a blending flag");
+                helper.assertTrue(reopened.isOldChunkAround(new ChunkPos(-31, 63), 1),
+                        "The radius must include the neighboring blending chunk");
+            }
+        } finally {
+            try (var files = Files.list(directory)) {
+                for (var path : files.toList()) Files.deleteIfExists(path);
+            }
+            Files.deleteIfExists(directory);
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void unloadSliceRespectsVanillaAndLeavesSavesUnboundedBySlice(GameTestHelper helper) {
+        var available = new AtomicBoolean(false);
+        var elapsed = new AtomicInteger();
+        java.util.function.BooleanSupplier vanilla = available::get;
+        var budget = new UnloadBudget(vanilla, elapsed::get, 0);
+        helper.assertTrue(!budget.getAsBoolean(), "Never extend the vanilla deadline");
+        available.set(true);
+        elapsed.set(3_999_999);
+        helper.assertTrue(budget.getAsBoolean(), "Allow work before the deadline");
+        elapsed.incrementAndGet();
+        helper.assertTrue(!budget.getAsBoolean(), "Yield before the next optional unload");
+        helper.assertTrue(UnloadBudget.forSaving(budget) == vanilla && UnloadBudget.forSaving(vanilla) == vanilla,
+                "Eager and explicit saves retain the original time check");
+        helper.assertTrue(new UnloadBudget(vanilla, elapsed::get, elapsed.get()).getAsBoolean(),
+                "Each tick has a fresh slice");
+        helper.succeed();
+    }
+
     @GameTest
     public void fabricNegotiationUsesAuditedSchemasRatherThanChannelNames(GameTestHelper helper) throws Exception {
         var channel = Identifier.parse("fixture:channel");
@@ -369,6 +493,96 @@ public final class RuntimeGameTests {
     }
 
     @GameTest
+    public void mixedChunkAndForgetRejectedBeforeTracking(GameTestHelper helper) throws Exception {
+        try (var fixture = new Fixture(helper)) {
+            var level = helper.getLevel();
+            var chunk = level.getChunkAt(fixture.player.blockPosition());
+            var calls = new AtomicInteger();
+            long before = rejectedCount(fixture.runtime);
+            var bundle = new ClientboundBundlePacket(List.of(
+                    new ClientboundLevelChunkWithLightPacket(chunk,level.getLightEngine(),null,null),
+                    new net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket(chunk.getPos())));
+            // Check the state before Connection.disconnect can retire the session.
+            boolean refused = false;
+            try { fixture.runtime.intercept(fixture.player, bundle, null, true); }
+            catch (IllegalStateException expected) { refused = expected.getMessage().contains("Unsupported state transition"); }
+            helper.assertTrue(refused && fixture.runtime.inspect(fixture.player).contains("Tracked chunks=0"),
+                    "Mixed bundle must be rejected before acquiring a key");
+            fixture.connection.send(bundle, f -> { if (!f.isSuccess()) calls.incrementAndGet(); });
+            helper.assertTrue(fixture.take().isEmpty() && !fixture.connection.isConnected() && calls.get() == 1,
+                    "Unsupported mixed bundle fails once before any child publication");
+            long after = rejectedCount(fixture.runtime);
+            helper.assertTrue(after == before + 1, "Rejected bundle counts exactly one disconnect, before=" + before + " after=" + after);
+        }
+        helper.succeed();
+    }
+
+    private static long rejectedCount(BlindstoneRuntime runtime) {
+        var report = runtime.diagnostics().sanitizedReport(runtime.configuration().current(),runtime.configuration().generation());
+        return JsonParser.parseString(report).getAsJsonObject().getAsJsonObject("counters").get("DISCONNECTED_VIEWERS").getAsLong();
+    }
+
+    @GameTest
+    public void sameConnectionReplacementInheritsPublication(GameTestHelper helper) throws Exception {
+        try (var fixture = new Fixture(helper)) {
+            var level = helper.getLevel();
+            var chunk = level.getChunkAt(fixture.player.blockPosition());
+            var calls = new AtomicInteger();
+            fixture.connection.send(net.minecraft.network.protocol.game.ClientboundChunkBatchStartPacket.INSTANCE);
+            fixture.connection.send(new ClientboundLevelChunkWithLightPacket(chunk,level.getLightEngine(),null,null),
+                    f -> { if (f.isSuccess()) calls.incrementAndGet(); });
+            fixture.connection.send(new net.minecraft.network.protocol.game.ClientboundChunkBatchFinishedPacket(1));
+            var replacement = new ServerPlayer(level.getServer(), level, fixture.player.getGameProfile(), ClientInformation.createDefault());
+            try {
+                replacement.setPos(fixture.player.position());
+                replacement.connection = fixture.player.connection;
+                replacement.connection.player = replacement;
+                fixture.runtime.filter(replacement, new ClientboundBlockUpdatePacket(fixture.player.blockPosition(), Blocks.STONE.defaultBlockState()));
+                fixture.runtime.remove(fixture.player);
+                var output = new ArrayList<Object>();
+                for (int i = 0; i < 150 && calls.get() == 0; i++) {
+                    fixture.runtime.beginTick();
+                    fixture.runtime.refresh(level);
+                    LightWorkers.betweenTicks();
+                    output.addAll(fixture.take());
+                }
+                helper.assertTrue(calls.get() == 1 && !fixture.runtime.chunkBacklogged(replacement)
+                        && output.stream().filter(p -> p instanceof net.minecraft.network.protocol.game.ClientboundChunkBatchFinishedPacket end
+                                && end.batchSize() == 1).count() == 1, "Continuing sender retains callback and publication ownership");
+            } finally {
+                fixture.runtime.remove(replacement);
+                fixture.player.connection.player = fixture.player;
+                TestPlayers.discard(replacement);
+            }
+        }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void biomeWritesAndReloadRetireCachedSnapshots(GameTestHelper helper) throws Exception {
+        var level = helper.getLevel();
+        var chunk = new net.minecraft.world.level.chunk.LevelChunk(level, ChunkPos.containing(helper.absolutePos(BlockPos.ZERO)));
+        var runtime = BlindstoneRuntime.get(level.getServer());
+        var policy = runtime.configuration().current().policy();
+        var cached = ChunkFilter.snapshotCached(chunk, policy, Map.of());
+        var desert = level.registryAccess().lookupOrThrow(net.minecraft.core.registries.Registries.BIOME)
+                .getOrThrow(net.minecraft.world.level.biome.Biomes.DESERT);
+        chunk.fillBiomesFromNoise((x, y, z) -> desert);
+        var fresh = ChunkFilter.snapshotCached(chunk, policy, Map.of());
+        var before = cached.getReadBuffer();
+        var after = fresh.getReadBuffer();
+        try {
+            helper.assertTrue(!before.equals(after) && ChunkFilter.snapshotCached(chunk, policy, Map.of()) == fresh,
+                    "A second viewer receives changed biome bytes even without a block write");
+        } finally { before.release(); after.release(); }
+        var columns = TerrainBoundary.columns(chunk);
+        runtime.tagsReloaded();
+        helper.assertTrue(TerrainBoundary.columns(chunk) != columns && ChunkFilter.snapshotCached(chunk, policy, java.util.Map.of()) != fresh,
+                "Tag reload drops both raw geological heights and encoded views");
+        helper.succeed();
+    }
+
+    @GameTest
     public void realChunkSendsUseDetachedFilteredData(GameTestHelper helper) throws Exception {
         try (var fixture = new Fixture(helper)) {
             var chunk = helper.getLevel().getChunkAt(fixture.player.blockPosition());
@@ -387,6 +601,12 @@ public final class RuntimeGameTests {
                     "Runtime must supply detached reconstructed light with coherent arrays");
             helper.assertTrue(fixture.runtime.inspect(fixture.player).contains("Tracked chunks=1"),
                     "Initial chunk delivery must register the tracking session");
+            var pose = new net.minecraft.world.entity.PositionMoveRotation(fixture.player.position(),
+                    net.minecraft.world.phys.Vec3.ZERO, 0, 0);
+            var correction = new net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket(1,pose,java.util.Set.of());
+            fixture.connection.send(new ClientboundBundlePacket(List.of(correction)));
+            helper.assertTrue(fixture.take().size() == 1 && fixture.runtime.inspect(fixture.player).contains("reserved mask bytes=0;"),
+                    "A bundled correction revokes the old private masks");
         }
         helper.succeed();
     }

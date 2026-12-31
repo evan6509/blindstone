@@ -46,10 +46,13 @@ def main():
             raise SystemExit('Failed, errored or skipped GameTests')
         cases = {case.get('name') for case in xml.iter('testcase')}
         if not cases.issuperset({
+                'blindstone_tests:blindstone_game_tests_delivered_masks_remain_frozen_across_tracking_changes',
                 'blindstone_tests:packet_filter_game_tests_terrain_columns_remain_stable_across_invalidation',
                 'blindstone_tests:playable_game_tests_redundant_public_refresh_keeps_explicit_sends_and_real_edits',
                 'blindstone_tests:visibility_game_tests_immediate_ore_sight_rejects_occlusion_exhaustion_and_unloaded_chunks',
                 'blindstone_tests:playable_game_tests_angled_mining_requires_an_open_sight_path_at_delivery',
+                'blindstone_tests:playable_game_tests_first_break_after_teleport_rechecks_opening_before_room_delivery',
+                'blindstone_tests:playable_game_tests_mining_acknowledgement_follows_only_fresh_published_break',
                 'blindstone_tests:playable_game_tests_position_corrections_retain_only_settled_public_chunks',
                 'blindstone_tests:packet_filter_game_tests_horizon_passes_match_direct_neighborhood_scan',
                 'blindstone_tests:client_chunk_game_tests_concealed_workshop_matches_empty_room_and_solid_rock_across_seams',

@@ -141,6 +141,13 @@ public final class ConfigurationGameTests {
             fails(helper, () -> manager.reload(helper.getLevel(), candidate -> invalidated[0] = true), IllegalArgumentException.class);
             helper.assertTrue(!invalidated[0] && manager.current() == original && manager.generation() == 1,
                     "Invalid reload must retain current configuration without invalidating active work");
+            var tooSmall = JsonParser.parseString(defaults).getAsJsonObject();
+            tooSmall.addProperty("protectedMaxY", 64);
+            tooSmall.getAsJsonObject("budgets").addProperty("maxMaskBytes", 8192);
+            Files.writeString(file, tooSmall.toString());
+            fails(helper, () -> new ConfigManager(file).loadInitial(helper.getLevel()), IllegalArgumentException.class);
+            fails(helper, () -> manager.reload(helper.getLevel(), candidate -> invalidated[0] = true), IllegalArgumentException.class);
+            helper.assertTrue(!invalidated[0] && manager.current() == original, "Nether mask minimum checked before publication");
             Files.writeString(file, defaults.replace("\"protectedMaxY\": 320", "\"protectedMaxY\": 48"));
             var replacement = manager.reload(helper.getLevel(), candidate -> {
                 helper.assertTrue(manager.current() == original && candidate.policy().maxY() == 48,
@@ -235,6 +242,23 @@ public final class ConfigurationGameTests {
             helper.assertTrue(diagnostics.status(config).contains("backlog=3") && diagnostics.status(config).contains("Y[-64,320)"),
                     "Status must show effective bounds and queue state");
         } finally { Files.deleteIfExists(destination); Files.deleteIfExists(directory); }
+        helper.succeed();
+    }
+
+    @GameTest
+    public void disabledEnforcementPreservesHistory(GameTestHelper helper) {
+        var d = diagnostics();
+        var path = BlindstoneDiagnostics.PacketPath.CHUNK_DATA;
+        d.activation(BlindstoneDiagnostics.Activation.ENFORCING);
+        d.observed(path, true);
+        d.enforcement(path, true);
+        d.activation(BlindstoneDiagnostics.Activation.DISABLED_BY_CONSOLE);
+        helper.assertTrue(!d.verify().contains("enforced=true") && d.verify().contains("previouslyEnforced=true"),
+                "Historical enforcement is distinct from active enforcement");
+        var json = JsonParser.parseString(d.sanitizedReport(BlindstoneConfig.defaults().forWorldBounds(-64,320), 1)).getAsJsonObject();
+        var evidence = json.getAsJsonObject("coverage").getAsJsonObject(path.name());
+        helper.assertTrue(!evidence.get("enforcementActive").getAsBoolean() && evidence.get("observed").getAsInt() == 1,
+                "Disable preserves aggregate evidence");
         helper.succeed();
     }
 

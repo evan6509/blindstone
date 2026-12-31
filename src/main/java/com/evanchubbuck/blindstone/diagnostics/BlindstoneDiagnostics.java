@@ -54,13 +54,21 @@ public final class BlindstoneDiagnostics {
         for (var timing : Timing.values()) timings.put(timing, new TimingAggregate());
     }
 
-    public synchronized void activation(Activation value) { activation = Objects.requireNonNull(value); }
+    public synchronized void activation(Activation value) {
+        activation = Objects.requireNonNull(value);
+        if (value == Activation.REFUSED || value == Activation.DISABLED_BY_CONSOLE)
+            paths.values().forEach(path -> path.enforcementActive = false);
+    }
     public synchronized void counts(int viewers, int chunks, int pendingJobs) {
         if (viewers < 0 || chunks < 0 || pendingJobs < 0) throw new IllegalArgumentException("Diagnostics counts cannot be negative");
         activeViewers = viewers; trackedChunks = chunks; backlog = pendingJobs;
     }
     public synchronized void hookLoaded(PacketPath path) { paths.get(path).hookLoaded = true; }
-    public synchronized void enforcement(PacketPath path, boolean active) { paths.get(path).enforcementActive = active; }
+    public synchronized void enforcement(PacketPath path, boolean active) {
+        var evidence = paths.get(path);
+        evidence.previouslyEnforced |= active;
+        evidence.enforcementActive = active && activation != Activation.REFUSED && activation != Activation.DISABLED_BY_CONSOLE;
+    }
     public synchronized void observed(PacketPath path, boolean filtered) {
         var value = paths.get(path);
         value.observed = add(value.observed, 1);
@@ -99,7 +107,7 @@ public final class BlindstoneDiagnostics {
             var evidence = entry.getValue();
             result.append(entry.getKey()).append(": loaded=").append(evidence.hookLoaded)
                     .append(", observed=").append(evidence.observed).append(", filtered=").append(evidence.filtered)
-                    .append(", enforced=").append(evidence.enforcementActive).append(", automatedTest=")
+                    .append(", enforced=").append(evidence.enforcementActive).append(", previouslyEnforced=").append(evidence.previouslyEnforced).append(", automatedTest=")
                     .append(evidence.automatedTestPassed).append(", liveTest=").append(evidence.liveTestPassed).append("; ");
         }
         return result.toString();
@@ -167,7 +175,7 @@ public final class BlindstoneDiagnostics {
         boolean hookLoaded;
         long observed;
         long filtered;
-        boolean enforcementActive;
+        boolean enforcementActive, previouslyEnforced;
         boolean automatedTestPassed;
         boolean liveTestPassed;
     }

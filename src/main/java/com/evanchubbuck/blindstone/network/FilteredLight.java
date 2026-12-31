@@ -312,35 +312,48 @@ public final class FilteredLight {
      * Direct skylight sources only propagate downward without attenuation. Thus neither hidden
      * emission nor hidden geometry can affect a coordinate Y >= protectedMaxY + 16.
      */
-    public static long estimatedJobBytes(ChunkPos center, PacketFilter.Context context) {
+    static record Layout(int min, int max, int safe, int cells, ChunkSnapshot[] loaded) {
+        long bytes() { return cells * 12L + 262144; }
+    }
+
+    /** Capture small halo metadata once. Reserve before allocating any propagation or packet buffers. */
+    static Layout layout(ChunkPos center, PacketFilter.Context context) {
+        if (!context.level().getServer().isSameThread()) throw new IllegalStateException("Light layout requires the owning server thread");
         int worldMin = context.level().getMinY(), worldMax = context.level().getMaxY() + 1;
-        int lowest = Math.min(context.policy().maxY(), context.policy().exteriorMinY() & ~15);
-        int highest = Math.min(context.policy().maxY(), context.policy().exteriorMinY());
+        var policy = context.policy();
+        if (policy.minY() != worldMin || policy.maxY() > worldMax) throw new IllegalArgumentException("Invalid light policy bounds");
+        int lowest = Math.min(policy.maxY(), policy.exteriorMinY() & ~15);
+        int highest = Math.min(policy.maxY(), policy.exteriorMinY());
+        var loaded = new ChunkSnapshot[9];
         for (int z = center.z() - 1; z <= center.z() + 1; z++) for (int x = center.x() - 1; x <= center.x() + 1; x++) {
             var chunk = context.level().getChunkSource().getChunkNow(x, z);
             if (chunk == null) continue;
-            if (context.policy().terrainEnabled() && context.policy().exteriorMinY() < context.policy().maxY())
-                highest = Math.max(highest, Math.min(context.policy().maxY(),
-                        com.evanchubbuck.blindstone.TerrainBoundary.maximum(chunk) + 1));
-            for (int i = 0; i < chunk.getSections().length; i++) {
-                int sectionMin = (chunk.getMinSectionY() + i) * 16;
-                if (context.policy().ores().mayHide(chunk.getSections()[i], sectionMin))
-                    highest = Math.max(highest, Math.min(context.policy().maxY(),
-                            Math.min(context.policy().ores().maxBlockHeight(), sectionMin + 16)));
+            var snapshot = captureChunk(chunk, context.masks(new ChunkPos(x,z)), policy);
+            loaded[(z - center.z() + 1) * 3 + x - center.x() + 1] = snapshot;
+            if (snapshot.boundary() != null)
+                highest = Math.max(highest, Math.min(policy.maxY(), snapshot.boundary().maximum() + 1));
+            for (int i = 0; i < snapshot.oreSections().length; i++) {
+                int bottom = (chunk.getMinSectionY() + i) * 16;
+                if (snapshot.oreSections()[i])
+                    highest = Math.max(highest, Math.min(policy.maxY(), Math.min(policy.ores().maxBlockHeight(), bottom + 16)));
+                if (snapshot.authorizedColumns()[i] != null && policy.protects(bottom)) lowest = Math.min(lowest, bottom);
             }
-            for (var entry : context.masks(new ChunkPos(x, z)).entrySet())
-                if (entry.getValue().count() != 0 && context.policy().protects(entry.getKey() * 16))
-                    lowest = Math.min(lowest, entry.getKey() * 16);
         }
         int min = lowest == worldMin ? worldMin - 16 : lowest;
-        int safe = ((highest + 15) & ~15) + 16;
+        int safe = Math.addExact((highest + 15) & ~15, 16);
         int max = safe >= worldMax ? worldMax + 16 : safe;
         long cells = ((long) max - min) * PLANE;
         if (cells < 1 || cells > 2_000_000) throw new BudgetExceededException("Filtered light job exceeds cell bound");
-        return cells * 12 + 262144;
+        return new Layout(min, max, safe, (int)cells, loaded);
     }
 
-    public static Job begin(ChunkPos center, PacketFilter.Context context) { return new Job(center, context); }
+    public static long estimatedJobBytes(ChunkPos center, PacketFilter.Context context) {
+        return layout(center, context).bytes();
+    }
+
+    public static Job begin(ChunkPos center, PacketFilter.Context context) {
+        return new Job(center, context, layout(center, context));
+    }
 
     // Light levels are always 0..15. Each job owns its arrays; writing one nibble
     // preserves the adjacent voxel, including when a cooperative slice yields.
@@ -371,7 +384,7 @@ public final class FilteredLight {
         private enum Phase { CAPTURE, BOUNDARY, INITIALIZE, SKY_SEED, SKY_FLOOD, BLOCK_SEED, BLOCK_FLOOD, PACK, DONE }
         private final ChunkPos center;
         private final PacketFilter.Context context;
-        private final ChunkSnapshot[] loaded = new ChunkSnapshot[9];
+        private final ChunkSnapshot[] loaded;
         private BlockState[][] states;
         private final int cellCount;
         private final boolean[] opaqueSections;
@@ -413,44 +426,19 @@ public final class FilteredLight {
         private long totalOperations;
         private long totalNanos;
 
-        private Job(ChunkPos center, PacketFilter.Context context) {
+        Job(ChunkPos center, PacketFilter.Context context, Layout layout) {
             this.center = center;
             this.context = context;
             requireThread();
             if (!context.level().dimension().equals(Level.OVERWORLD) && !context.level().dimension().equals(Level.NETHER)) throw new IllegalArgumentException("Filtered light supports the Overworld and Nether only");
             worldMin = context.level().getMinY();
             worldMax = context.level().getMaxY() + 1;
-            if (context.policy().minY() != worldMin || context.policy().maxY() > worldMax) throw new IllegalArgumentException("Invalid light policy bounds");
-            int lowest = Math.min(context.policy().maxY(), context.policy().exteriorMinY() & ~15);
-            int highestPrivate = Math.min(context.policy().maxY(), context.policy().exteriorMinY());
-            for (int z = center.z() - 1; z <= center.z() + 1; z++) for (int x = center.x() - 1; x <= center.x() + 1; x++) {
-                var chunk = context.level().getChunkSource().getChunkNow(x, z);
-                if (chunk == null) continue;
-                if (context.policy().terrainEnabled() && context.policy().exteriorMinY() < context.policy().maxY())
-                    highestPrivate = Math.max(highestPrivate, Math.min(context.policy().maxY(),
-                            com.evanchubbuck.blindstone.TerrainBoundary.maximum(chunk) + 1));
-                for (int i = 0; i < chunk.getSections().length; i++) {
-                    int sectionMin = (chunk.getMinSectionY() + i) * 16;
-                    if (context.policy().ores().mayHide(chunk.getSections()[i], sectionMin))
-                        highestPrivate = Math.max(highestPrivate, Math.min(context.policy().maxY(),
-                                Math.min(context.policy().ores().maxBlockHeight(), sectionMin + 16)));
-                }
-                var masks = Map.copyOf(context.masks(new ChunkPos(x, z)));
-                loaded[(z - center.z() + 1) * 3 + x - center.x() + 1] = captureChunk(chunk, masks, context.policy());
-                for (var entry : masks.entrySet()) {
-                    int sectionY = entry.getKey() * 16;
-                    if (entry.getValue().count() != 0 && context.policy().protects(sectionY)) lowest = Math.min(lowest, sectionY);
-                }
-            }
-            // Everything below the first authorized section is analytically opaque replacement.
-            // If that section reaches the build floor, include the public void boundary as air.
-            minY = lowest == worldMin ? worldMin - 16 : lowest;
-            safeCopyY = Math.addExact((highestPrivate + 15) & ~15, 16);
-            maxY = safeCopyY >= worldMax ? worldMax + 16 : safeCopyY;
+            loaded = layout.loaded();
+            minY = layout.min();
+            safeCopyY = layout.safe();
+            maxY = layout.max();
             height = maxY - minY;
-            int cells = Math.toIntExact((long) height * PLANE);
-            if (cells < 1 || cells > 2_000_000) throw new BudgetExceededException("Filtered light job exceeds cell bound");
-            cellCount=cells;
+            cellCount = layout.cells();
             // A whole halo slab below every terrain boundary with no private mask is
             // exactly replacement rock. Do not reconstruct its half-million dark cells.
             opaqueSections = new boolean[height / 16];
@@ -842,6 +830,7 @@ public final class FilteredLight {
                     }
                     packSection++; return;
                 }
+                boolean previousMissing = inheritedSky;
                 rawSky = rawBlock = inheritedSky = false;
                 if (sectionY >= safeCopyY) {
                     var skyData = context.level().getLightEngine().getLayerListener(LightLayer.SKY)
@@ -853,7 +842,14 @@ public final class FilteredLight {
                     // Vanilla BlockLightSectionStorage returns zero for a missing layer.
                     rawBlock=true;
                     // A missing sky layer inherits the next layer's bottom plane at every Y.
+                    // Consecutive absent layers inherit the same bottom plane. Reuse
+                    // only a sampled missing layer, never queued data from a present layer.
                     inheritedSky=skyData==null;
+                    if (inheritedSky && previousMissing) {
+                        skyLayers[packSection] = skyLayers[packSection - 1].clone();
+                        packSection++;
+                        return;
+                    }
                 }
                 if (!rawSky) skyLayers[packSection] = new byte[2048];
                 if (!rawBlock) blockLayers[packSection] = new byte[2048];

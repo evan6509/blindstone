@@ -196,7 +196,16 @@ public final class GeometrySnapshot {
             // Only eligible static cells enter this capture-local cache. Reusing one
             // also reuses its eligibility decision; halo overrides still take priority.
             var cached = staticShapes.get(state);
-            if (cached != null) { cells[i] = cached; continue; }
+            if (cached != null) {
+                // A continuous run of the same static state has the same two shapes.
+                // Stop at the first animated neighbor override, even on a uniform row.
+                do {
+                    cells[i++] = cached;
+                    x++;
+                } while (x < sizeX && states[i] == state && (!moving || !movingHalo[i]));
+                x--;
+                continue;
+            }
             if (com.evanchubbuck.blindstone.diagnostics.WorkMetrics.enabled)
                 com.evanchubbuck.blindstone.diagnostics.WorkMetrics.geometryClassifications++;
             boolean cacheable = !state.getBlock().hasDynamicShape() && !state.hasOffsetFunction()

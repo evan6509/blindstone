@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package and verify only Blindstone's installable JAR, notes and checksums."""
+"""Package and verify Blindstone's selected installable JARs, notes and checksums."""
 import hashlib
 import os
 from pathlib import Path
@@ -54,6 +54,10 @@ def notes(version, commit, repository, jar, metadata, previous=None):
               '', 'Fabric API is a separate required download. No client mod is required.', '',
               'This private alpha retains the acceptance limits documented in the README; automated checks do not establish graphical or adversarial-client acceptance.',
               '', f'Source: [{commit}]({url}/commit/{commit}).', f'<!-- blindstone-commit: {commit} -->', '']
+    if os.environ.get("INCLUDE_SERVER_PLUGIN") == "true":
+        lines += ["## Standalone plugin", "",
+                  f"Put `{FILENAME}` in `plugins/` on Java 25 Spigot, Paper, Purpur or Folia for Minecraft 26.2 or 26.3.",
+                  "Only nearby non-player entities in Overworld-type worlds are filtered. **Terrain and ores are fully exposed.**", ""]
     return '\n'.join(lines)
 
 
@@ -100,8 +104,6 @@ def package(directory, version, commit, repository, previous=None):
         source, = [p for p in Path("server-plugin/build/libs").glob("*.jar")
                    if not p.name.endswith(("-sources.jar", "-javadoc.jar", "-plain.jar"))]
         files.append(Path(shutil.copyfile(source, directory / FILENAME)))
-        with (directory / "CHANGELOG.md").open("a") as notes_file:
-            notes_file.write(f"\nStandalone server port: put `{FILENAME}` in `plugins/`.\n")
     (directory / 'SHA256SUMS').write_text(''.join(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n' for p in files))
     verify_assets(directory, version, commit)
 

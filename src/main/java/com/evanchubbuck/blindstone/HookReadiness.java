@@ -15,6 +15,8 @@ public final class HookReadiness {
     public static void verify() {
         ready = false;
         ClassLoader loader = HookReadiness.class.getClassLoader();
+        requireTarget(loader, "net.minecraft.server.MinecraftServer", RequiredHook.class);
+        requireTarget(loader, "net.minecraft.server.network.ServerGamePacketListenerImpl", RequiredHook.class);
         requireTarget(loader, "net.minecraft.network.Connection", PacketCompletion.class);
         requireTarget(loader, "net.minecraft.server.network.ServerCommonPacketListenerImpl", ServerCommonListenerAccess.class);
         requireTarget(loader, "net.minecraft.server.level.ChunkMap$TrackedEntity", TrackedEntityAccess.class);

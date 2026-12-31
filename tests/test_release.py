@@ -171,6 +171,12 @@ class Artifacts(ArtifactFixture):
                 with self.assertRaises(SystemExit):
                     ra.verify_assets(self.directory, BASE, SHA)
 
+    def test_combined_notes_explain_plugin_scope(self):
+        with patch.dict(os.environ, INCLUDE_SERVER_PLUGIN='true'), patch.object(ra.subprocess, 'check_output', return_value=''):
+            text = ra.notes(BASE, SHA, 'owner/repo', self.jar, self.metadata)
+        for detail in ('blindstone-server.jar', '26.2 or 26.3', 'Folia', 'non-player entities', 'Terrain and ores are fully exposed'):
+            self.assertIn(detail, text)
+
     def test_source_and_version_in_notes(self):
         with patch.object(ra.subprocess, 'check_output', return_value=f'{SHA}\0Fix *visibility* @someone\n'):
             text = ra.notes(BASE, SHA, 'owner/repo', self.jar, self.metadata)

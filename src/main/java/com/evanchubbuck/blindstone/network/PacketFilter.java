@@ -65,6 +65,7 @@ public final class PacketFilter {
         default boolean isPlayerEntity(int entityId) { return false; }
         default boolean isEntityKnown(int entityId) { return isEntityVisible(entityId); }
         default void entitySpawned(int entityId) { }
+        default boolean beforeFilter(Packet<?> packet) { return true; }
         default void entityRemoved(int entityId) { }
         /** Coherent viewer-filtered lighting must be prepared before chunk/light publication. */
         default ClientboundLightUpdatePacketData light(ChunkPos chunk) { throw new IllegalStateException("Filtered lighting is not ready"); }
@@ -128,7 +129,7 @@ public final class PacketFilter {
         if (!context.level().getServer().isSameThread()) {
             throw new IllegalStateException("Outgoing filtering requires the owning server thread");
         }
-        Packet<?> result = filterOwned(packet, context);
+        Packet<?> result = context.beforeFilter(packet) ? filterOwned(packet, context) : null;
         context.observed(packet, result != packet);
         return result;
     }

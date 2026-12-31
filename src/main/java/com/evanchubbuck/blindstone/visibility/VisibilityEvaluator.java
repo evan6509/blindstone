@@ -87,6 +87,29 @@ public final class VisibilityEvaluator {
         return GeometrySnapshot.captureLoaded(level, min, max);
     }
 
+    /** A single strict ray. The caller discards it on endpoint or geometry changes.
+     * Retain only the DDA cursor and current cell shapes, never the whole snapshot. */
+    public static final class EntityRay {
+        private final RayCursor cursor;
+        private boolean unavailable;
+
+        public EntityRay(Vec3 from, Vec3 to) {
+            checkPoints(from, to);
+            cursor = new RayCursor(from, to, null, false);
+        }
+
+        public SightResult advance(GeometrySnapshot geometry, int work) {
+            if (work < 1 || !geometry.hasSightGeometry()) throw new IllegalArgumentException("Invalid ray slice");
+            var budget = new Budget(work);
+            var status = cursor.advance(geometry, budget);
+            unavailable = budget.unavailable;
+            return new SightResult(status == Ray.CLEAR, status != Ray.EXHAUSTED && !unavailable,
+                    budget.used, geometry.blocks());
+        }
+
+        public boolean unavailable() { return unavailable; }
+    }
+
     /** Strict point sight for entities: the complete segment, including its end cell, must be clear. */
     public static SightResult clearSight(GeometrySnapshot geometry, Vec3 from, Vec3 to, int maxRayWork) {
         return pointSight(geometry, from, to, null, maxRayWork, false);
