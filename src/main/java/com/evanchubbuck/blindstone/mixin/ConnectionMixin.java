@@ -22,6 +22,18 @@ import org.spongepowered.asm.mixin.Shadow;
 /** Covers listener sends, direct Connection sends, and pending actions before the Netty dispatch. */
 @Mixin(Connection.class)
 public abstract class ConnectionMixin implements com.evanchubbuck.blindstone.runtime.PacketCompletion {
+    @org.spongepowered.asm.mixin.Unique
+    private final java.util.concurrent.atomic.AtomicBoolean blindstone$rejected = new java.util.concurrent.atomic.AtomicBoolean();
+
+    @Override public boolean blindstone$markDisconnected() {
+        return blindstone$rejected.compareAndSet(false, true);
+    }
+
+    @org.spongepowered.asm.mixin.Unique
+    private void blindstone$recordRejection(BlindstoneRuntime runtime) {
+        if (runtime != null && blindstone$markDisconnected()) runtime.recordRejection();
+    }
+
     @Shadow private Channel channel;
     @Shadow public abstract PacketListener getPacketListener();
     @Shadow public abstract void disconnect(Component reason);
@@ -38,6 +50,7 @@ public abstract class ConnectionMixin implements com.evanchubbuck.blindstone.run
         var server = ((ServerCommonListenerAccess) game).blindstone$server();
         // No mutable world content or viewer state may be consulted from a channel/worker thread.
         if (!server.isSameThread()) {
+            blindstone$recordRejection(BlindstoneRuntime.get(server));
             disconnect(Component.literal("Blindstone rejected a world packet sent outside the owning server thread."));
             complete(callback, new IllegalStateException("Unsafe asynchronous world packet"));
             return;
@@ -54,6 +67,7 @@ public abstract class ConnectionMixin implements com.evanchubbuck.blindstone.run
             }
             else original.call(safe, callback, flush);
         } catch (RuntimeException failure) {
+            blindstone$recordRejection(BlindstoneRuntime.get(server));
             org.slf4j.LoggerFactory.getLogger("blindstone").error("Outgoing protection failed for {}",packet.getClass().getSimpleName(),failure);
             disconnect(Component.literal("Blindstone stopped an unsafe packet; protection could not maintain this connection."));
             complete(callback, failure);

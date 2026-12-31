@@ -54,7 +54,7 @@ public record BlindstoneConfig(int schemaVersion, List<String> dimensions, int p
         long maskBytesPerChunk = ((long) protectedMaxY - worldMinY) / 16 * 1024;
         if (budgets.maxMaskBytes() < maskBytesPerChunk)
             throw invalid("maxMaskBytes cannot hold one tracked chunk's delivered and pending masks");
-        return new EffectiveConfig(this, policy, maskBytesPerChunk, netherOre.resolve());
+        return new EffectiveConfig(this, policy, maskBytesPerChunk, null);
     }
 
     public ConcealmentPolicy policyFor(net.minecraft.server.level.ServerLevel level) {
@@ -138,12 +138,11 @@ public record BlindstoneConfig(int schemaVersion, List<String> dimensions, int p
     }
 
     public record EffectiveConfig(BlindstoneConfig settings, ConcealmentPolicy policy, long maskBytesPerTrackedChunk,
-            com.evanchubbuck.blindstone.OrePolicy netherPolicy) {
-        public ConcealmentPolicy policyFor(net.minecraft.server.level.ServerLevel level) {
+                                  ConcealmentPolicy netherPolicy) {
+        public ConcealmentPolicy forLevel(net.minecraft.server.level.ServerLevel level) {
             if (level.dimension().equals(net.minecraft.world.level.Level.OVERWORLD)) return policy;
-            if (level.dimension().equals(net.minecraft.world.level.Level.NETHER))
-                return new ConcealmentPolicy(level.getMinY(), level.getMaxY() + 1, level.getMinY(), netherPolicy, false);
-            throw invalid("Unsupported dimension");
+            if (level.dimension().equals(net.minecraft.world.level.Level.NETHER) && netherPolicy != null) return netherPolicy;
+            throw invalid("No policy for this level");
         }
     }
 

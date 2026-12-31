@@ -150,6 +150,45 @@ class ViewTest {
         verify(player, never()).hasLineOfSight(other);
     }
 
+    @Test void persistentFailureDoesNotBlockHealthyTargets() {
+        view.scan();
+        visible.add(mob);
+        doThrow(new IllegalStateException()).when(player).showEntity(plugin, mob);
+        var other = add(Mob.class, 8);
+        assertThrows(IllegalStateException.class, view::scan);
+        assertEquals(Set.of(mob, other), ours);
+        when(other.getLocation()).thenReturn(new Location(world, 80, 64, 0));
+        assertThrows(IllegalStateException.class, view::scan);
+        assertEquals(Set.of(mob), ours);
+        verify(player, times(2)).showEntity(plugin, mob);
+    }
+
+    @Test void failedHideDoesNotClaimOwnership() {
+        doThrow(new IllegalStateException()).when(player).hideEntity(plugin, mob);
+        assertThrows(IllegalStateException.class, view::scan);
+        view.releaseAll();
+        verify(player, never()).showEntity(any(), any());
+    }
+
+    @Test void failedSchedulingAndRetirementFenceStaleScans() {
+        when(plugin.getLogger()).thenReturn(java.util.logging.Logger.getAnonymousLogger());
+        var scans = new ArrayList<Runnable>();
+        var sessions = new Sessions(new Platform(plugin) {
+            @Override Runnable repeat(Player p, Runnable scan, Runnable retire) {
+                scans.add(scan);
+                if (scans.size() <= 2) throw new IllegalStateException();
+                return null;
+            }
+        });
+        sessions.join(player);
+        assertEquals(2, scans.size());
+        scans.forEach(Runnable::run);
+        sessions.join(player);
+        assertEquals(3, scans.size());
+        scans.getLast().run();
+        verify(player, never()).getNearbyEntities(anyDouble(), anyDouble(), anyDouble());
+    }
+
     @Test void aFailedReleaseCanBeRetried() {
         view.scan();
         visible.add(mob);

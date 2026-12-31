@@ -56,7 +56,7 @@ def scan(run):
 
 def compare(control, protected):
     a, b = (json.loads((path / "result.json").read_text()) for path in (control, protected))
-    scenario = "mining" if "mining" in a else "trial"
+    scenario = next((key for key in ("stress", "mining") if key in a), "trial")
     for run, baseline in ((a, True), (b, False)):
         if (run["status"] != "PASS" or run["server_exit"] != 0 or scenario not in run
                 or run[scenario]["baseline"] is not baseline):
@@ -71,7 +71,7 @@ def compare(control, protected):
     original, filtered = scan(control), scan(protected)
     shared = original.keys() & filtered.keys()
     required = {(0, 0)}
-    if scenario == "trial":
+    if scenario in ("trial", "stress"):
         required.update((cx, 0) for cx in a[scenario].get("destination_chunks_x", [24]))
     if not required <= shared:
         raise ValueError("Missing full chunks at trial destinations")

@@ -46,6 +46,76 @@ public final class BlindstoneGameTests {
     }
 
     @GameTest
+    public void flatSectionsMatchVanillaColumnsAndFallbackBeforeMutation(GameTestHelper helper) {
+        var level = helper.getLevel();
+        var factory = level.palettedContainerFactory();
+        var pos = new ChunkPos(-5, 12);
+        java.util.function.Supplier<net.minecraft.world.level.chunk.ProtoChunk> fresh = () -> {
+            var chunk = new net.minecraft.world.level.chunk.ProtoChunk(pos, net.minecraft.world.level.chunk.UpgradeData.EMPTY,
+                    level, factory, null);
+            chunk.setPersistedStatus(net.minecraft.world.level.chunk.status.ChunkStatus.BIOMES);
+            return chunk;
+        };
+        var layers = new ArrayList<BlockState>();
+        for (int i = 0; i < 35; i++) layers.add((i < 16 ? Blocks.STONE : i < 31 ? Blocks.GRANITE :
+                i == 31 ? Blocks.DEEPSLATE : Blocks.GRASS_BLOCK).defaultBlockState());
+        var fast = fresh.get();
+        var slow = fresh.get();
+        var oldBiomes = fast.getSection(0).getBiomes();
+        check(helper, FlatTerrain.fill(fast, layers, factory) && fast.getSection(0).getBiomes() == oldBiomes,
+                "Solid flat columns keep the generated biome palette");
+        var cursor = new BlockPos.MutableBlockPos();
+        for (var type : slow.getPersistedStatus().heightmapsAfter()) slow.getOrCreateHeightmapUnprimed(type);
+        for (int i = 0; i < layers.size(); i++) for (int x = 0; x < 16; x++) for (int z = 0; z < 16; z++)
+            slow.setBlockState(cursor.set(x, slow.getMinY() + i, z), layers.get(i));
+        for (int i = 0; i < fast.getSections().length; i++) {
+            var a = fast.getSection(i);
+            var b = slow.getSection(i);
+            check(helper, a.hasOnlyAir() == b.hasOnlyAir() && a.isRandomlyTicking() == b.isRandomlyTicking()
+                    && a.hasFluid() == b.hasFluid(), "Section counters must match");
+            for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) for (int z = 0; z < 16; z++)
+                if (a.getBlockState(x,y,z) != b.getBlockState(x,y,z)) throw new AssertionError("Flat terrain differs");
+        }
+        for (var type : slow.getPersistedStatus().heightmapsAfter())
+            check(helper, Arrays.equals(fast.getOrCreateHeightmapUnprimed(type).getRawData(),
+                    slow.getOrCreateHeightmapUnprimed(type).getRawData()), "Worldgen heightmaps must match");
+        check(helper, !FlatTerrain.fill(fast, layers, factory), "Never regenerate a populated chunk");
+        var fallback = fresh.get();
+        layers.set(34, null);
+        check(helper, !FlatTerrain.fill(fallback, layers, factory) && fallback.getSection(0).hasOnlyAir()
+                && fallback.getHeightmaps().isEmpty(), "Deferred layers must fall back before mutation");
+        helper.succeed();
+    }
+
+    @GameTest
+    public void deliveredMasksRemainFrozenAcrossTrackingChanges(GameTestHelper helper) {
+        var state = new ViewerState(3, -4, 20);
+        long chunk = ChunkPos.pack(-41, 12);
+        state.track(chunk);
+        state.track(ChunkPos.pack(200, -30));
+        check(helper, state.mayTrackNear(-43, 14, 2) && !state.mayTrackNear(-44, 14, 2),
+                "Retained chunks remain reachable at both edges of the light halo");
+        var bits = new BitSet();
+        bits.set(0, 100);
+        var first = SectionVisibility.from(bits);
+        bits.clear(21);
+        bits.set(4095);
+        var next = SectionVisibility.from(bits);
+        check(helper, !first.covers(next) && !next.covers(first) && first.union(next).covers(first)
+                && first.subtract(next).count() == 1, "Equal counts must never substitute for identical masks");
+        state.markDelivered(state.queue(chunk, Map.of(1, first)));
+        var frozen = state.deliveredSections(chunk);
+        state.markDelivered(state.queue(chunk, Map.of(1, next)));
+        check(helper, !frozen.get(1).covers(next) && state.delivered(chunk, 1).covers(next),
+                "An old light context cannot acquire later discoveries");
+        state.reset();
+        state.track(ChunkPos.pack(200, -30));
+        check(helper, !state.mayTrackNear(-41, 12, 2) && state.deliveredSections(chunk).isEmpty(),
+                "Reset clears both tracked bounds and knowledge");
+        helper.succeed();
+    }
+
+    @GameTest
     public void partialSectionsWriteOnlyAuthorizedCells(GameTestHelper helper) {
         var real=fixture(helper.getLevel());
         com.evanchubbuck.blindstone.diagnostics.WorkMetrics.enabled=true;
@@ -246,6 +316,14 @@ public final class BlindstoneGameTests {
         check(helper, !viewer.isCurrent(stale) && !viewer.markDelivered(stale), "Old geometry must not authorize data");
         check(helper, viewer.delivered(1, 0).count() == 1, "Previously sent knowledge persists during tracking");
         check(helper, viewer.pendingCount() == 0, "Stale queued work must be discarded");
+        var waiting = viewer.queue(1, Map.of(0, mask(new BlockPos(4, 5, 6))));
+        viewer.track(ChunkPos.pack(20, 0));
+        viewer.untrack(ChunkPos.pack(20, 0));
+        var refresh = viewer.reconcealTracked();
+        check(helper, refresh.remove(1L) && refresh.isEmpty() && viewer.trackedCount() == 1
+                && viewer.phase(1) == ViewerState.Phase.CONCEALED && !viewer.markDelivered(waiting)
+                && viewer.delivered(1, 0).count() == 0 && !viewer.mayTrackNear(20, 0, 1),
+                "A correction keeps only tracking, revokes pending and delivered masks and tightens bounds");
         helper.succeed();
     }
 
@@ -343,6 +421,29 @@ public final class BlindstoneGameTests {
                 new InetSocketAddress("127.0.0.1", 25565), new NameAndId(UUID.randomUUID(), "BlindstoneProbe"));
         check(helper, rejection != null && rejection.getString().equals(BlindstoneMod.ADMISSION_DENIED),
                 "Mandatory transformed login hook must deny players before any real world is delivered");
+        helper.succeed();
+    }
+
+    @GameTest
+    public void snapshotAccountingChargesOnlyRetainedViews(GameTestHelper helper) throws Exception {
+        var level = helper.getLevel();
+        var hot = blank(level);
+        var changing = blank(level);
+        var policy = policy(level);
+        var bytes = ChunkFilter.class.getDeclaredField("cacheBytes");
+        bytes.setAccessible(true);
+        ChunkFilter.clear();
+        var unchanged = ChunkFilter.snapshotCached(hot, policy, Map.of());
+        long baseline = bytes.getLong(null);
+        for (int i = 0; i < 8; i++) {
+            ChunkFilter.snapshotCached(changing, policy, Map.of());
+            ChunkFilter.snapshotCached(changing, policy, Map.of(1, mask(new BlockPos(3,20,4))));
+            ChunkFilter.invalidate(changing);
+            check(helper, bytes.getLong(null) == baseline && ChunkFilter.snapshotCached(hot, policy, Map.of()) == unchanged,
+                    "Alternating private masks only charge retained bytes and leave the other view hot");
+        }
+        ChunkFilter.invalidate(hot);
+        check(helper, bytes.getLong(null) == 0, "Explicit invalidation releases all encoded bytes");
         helper.succeed();
     }
 

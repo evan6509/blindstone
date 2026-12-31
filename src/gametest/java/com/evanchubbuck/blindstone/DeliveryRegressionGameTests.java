@@ -256,6 +256,38 @@ public final class DeliveryRegressionGameTests {
     }
 
     @GameTest
+    public void forgottenPrefixCannotReappearAfterRetracking(GameTestHelper h) throws Exception {
+        var level = h.getLevel();
+        try (var config = new Settings(h, 2, 1); var viewer = new Viewer(h)) {
+            var center = viewer.player.chunkPosition();
+            var neighbor = level.getChunk(center.x() + 1, center.z());
+            var completions = new ArrayList<String>();
+            viewer.connection.send(ClientboundChunkBatchStartPacket.INSTANCE);
+            viewer.connection.send(new ClientboundLevelChunkWithLightPacket(level.getChunk(center.x(), center.z()),
+                    level.getLightEngine(), null, null), f -> { if (f.isSuccess()) completions.add("forgotten"); });
+            viewer.connection.send(new ClientboundLevelChunkWithLightPacket(neighbor, level.getLightEngine(), null, null),
+                    f -> { if (f.isSuccess()) completions.add("neighbor"); });
+            viewer.connection.send(new ClientboundChunkBatchFinishedPacket(2),
+                    f -> { if (f.isSuccess()) completions.add("finish"); });
+            // Cancel the entire reserved group while the suffix is waiting for its only global slot.
+            viewer.connection.send(new ClientboundForgetLevelChunkPacket(center));
+            viewer.sendChunk();
+            for (int tick = 0; tick < 150 && viewer.runtime.chunkBacklogged(viewer.player); tick++) viewer.tick(h);
+            var chunks = viewer.history.stream().filter(ClientboundLevelChunkWithLightPacket.class::isInstance)
+                    .map(ClientboundLevelChunkWithLightPacket.class::cast).toList();
+            h.assertTrue(viewer.connection.isConnected() && chunks.size() == 2
+                    && chunks.getFirst().x() == center.x() + 1 && chunks.getLast().x() == center.x(),
+                    "The new center frame must follow the surviving batch member");
+            h.assertTrue(completions.equals(List.of("forgotten", "neighbor", "finish"))
+                    && viewer.history.stream().filter(ClientboundChunkBatchStartPacket.class::isInstance).count() == 1
+                    && viewer.history.stream().filter(p -> p instanceof ClientboundChunkBatchFinishedPacket end
+                            && end.batchSize() == 1).count() == 1,
+                    "Only the surviving member counts, with each callback completed once in order");
+        }
+        h.succeed();
+    }
+
+    @GameTest
     public void saturatedStandaloneChunkMustBeRetried(GameTestHelper h) throws Exception {
         try (var config = new Settings(h, 1); var v = new Viewer(h)) {
             var cp=v.player.chunkPosition();

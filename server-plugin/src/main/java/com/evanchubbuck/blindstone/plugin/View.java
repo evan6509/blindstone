@@ -134,8 +134,17 @@ final class View {
             if (sightings.size() > LIMIT) sightings.pollFirstEntry();
             release(id, target);
         } else if (pass > sightings.getOrDefault(id, 0L) && (previous != null || hidden.size() < LIMIT)) {
-            if (previous == null || previous.get() != target) hidden.put(id, new WeakReference<>(target));
-            if (shown) viewer.hideEntity(platform.plugin, target);
+            if (!shown) return;
+            // Make ownership visible to reentrant teleport/quit handlers during hideEntity.
+            var claim = new WeakReference<>(target);
+            hidden.put(id, claim);
+            try {
+                viewer.hideEntity(platform.plugin, target);
+            } catch (RuntimeException failure) {
+                if (previous == null) hidden.remove(id, claim);
+                else hidden.replace(id, claim, previous);
+                throw failure;
+            }
         }
     }
 
@@ -158,7 +167,7 @@ final class View {
         try {
             viewer.showEntity(platform.plugin, target);
         } catch (RuntimeException failure) {
-            hidden.put(id, ref);
+            hidden.putIfAbsent(id, ref);
             throw failure;
         }
     }

@@ -6,6 +6,7 @@ flag, proxy, or existing server is used. This protocol client does not render or
 """
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
 import json
@@ -99,14 +100,19 @@ class Reader:
         assert not self.stream.read(1), "Unconsumed audited packet fields"
 
 
-def palette(reader, entries, local_max):
+def palette(reader, entries, local_max, *, expand=True):
     bits = reader.number("B")
     assert bits <= 32
     if bits == 0:
-        return [reader.vint()] * entries
+        value = reader.vint()
+        return [value] * entries if expand else None
     values = [reader.vint() for _ in range(reader.vint())] if bits <= local_max else None
     per_long = 64 // bits
-    words = [reader.number("Q") for _ in range(math.ceil(entries / per_long))]
+    size = math.ceil(entries / per_long)
+    if not expand:
+        reader.read(size * 8)
+        return None
+    words = [reader.number("Q") for _ in range(size)]
     indices = [(words[i // per_long] >> ((i % per_long) * bits)) & ((1 << bits) - 1) for i in range(entries)]
     return [values[i] for i in indices] if values is not None else indices
 
@@ -117,6 +123,7 @@ class MiningProbe:
         self.events = {pos: [] for pos in cells}
         self.acks = {}
         self.deltas = 0
+        self.delta_counts = Counter()
         self.last_chunk = None
         self.sections = {}
         for x, y, z in self.events:
@@ -130,6 +137,7 @@ class MiningProbe:
             return
         if source != "chunk":
             self.deltas += 1
+            self.delta_counts[pos] += 1
         if not history or history[-1][1] != state:
             history.append((time.monotonic(), state, source))
 
@@ -143,7 +151,8 @@ class MiningProbe:
 
 
 class Bot:
-    def __init__(self, port, name, metadata, view_distance=2, mining=None):
+    def __init__(self, port, name, metadata, view_distance=2, mining=None, *, stress=False):
+        self.stress = stress
         self.name, self.meta = name, metadata
         self.mining = mining
         self.view_distance = view_distance
@@ -152,6 +161,7 @@ class Bot:
         self.sample_updates = []
         self.sample_history = []
         self.visited_chunks = set()
+        self.chunk_arrivals = {}
         self.phase = "login"
         self.counts = Counter()
         self.registries = {}
@@ -392,10 +402,13 @@ class Bot:
             r.read(r.vint() * 8)
         sections = Reader(r.read(r.vint()))
         sample = {}
+        # A single Python process serves 20 connections. Parse all framing, but
+        # avoid expanding 98,304 unused block indices per off-site stress chunk.
+        expand = not self.stress or (x, z) == (0, 0)
         for y in range(self.min_y, self.min_y + self.height, 16):
             sections.read(4)  # Non-air and fluid counts, separately in 26.3.
-            states = palette(sections, 4096, 8)
-            palette(sections, 64, 3)
+            states = palette(sections, 4096, 8, expand=expand)
+            palette(sections, 64, 3, expand=expand)
             if x == 0 and z == 0:
                 if self.mining:
                     self.mining.section(y >> 4, states)
@@ -423,6 +436,7 @@ class Bot:
             self.loading = False
         if self.mining:
             self.mining.last_chunk = time.monotonic()
+        self.chunk_arrivals.setdefault((x, z), time.monotonic())
         self.visited_chunks.add((x, z))
         if self.first_chunk_ms is None:
             self.first_chunk_ms = round(1000 * (time.monotonic() - self.started), 2)
@@ -607,6 +621,170 @@ def mining_trial(args, port, meta, run, result, bots, console, lines):
         trial[metric] = {f"p{p}": values[math.ceil(len(values) * p / 100) - 1] for p in (50, 95, 99, 100)}
 
 
+STRESS_PLAYERS = 20
+GROUP_SIZE = 5
+WALK_STEPS = 180
+
+
+def stress_groups(bots, stage):
+    assert len(bots) == STRESS_PLAYERS
+    # Keep simultaneous miners 12 blocks apart, beyond prediction correction range.
+    groups = STRESS_PLAYERS // GROUP_SIZE
+    return [bots[(stage + role) % groups::groups] for role in range(groups)]
+
+
+def stress_floor(index):
+    # Two air blocks and a solid separator. All probes fit in chunk zero at 0 <= y < 64.
+    return 1 + 3 * index
+
+
+def walk(bots, origin):
+    deadline = time.monotonic()
+    for step in range(1, WALK_STEPS + 1):
+        # Compensate for write time, but never replay a long stall as a burst.
+        deadline = max(deadline + 0.05, time.monotonic())
+        time.sleep(max(0, deadline - time.monotonic()))
+        for lane, bot in enumerate(bots):
+            bot.send("move_player_pos", struct.pack(">dddB", origin + step * 0.2, 80, 2.5 + 2 * lane, 1))
+            # 26.3 rejects a second position before the client ends its tick.
+            bot.send("client_tick_end")
+    return time.monotonic()
+
+
+def check_private_rooms(probe, own_floor, stone):
+    for pos, history in probe.events.items():
+        if pos[1] != own_floor + 1:
+            assert [state for _, state, _ in history] == [stone], f"Other room visible at {pos}"
+            assert not probe.delta_counts[pos], f"Hidden update at {pos}"
+
+
+def stress_trial(args, port, meta, run, result, bots, console, lines):
+    stone, air, diamond = (meta["blocks"][key] for key in ("stone", "air", "diamond_ore"))
+    trial = result["stress"] = {
+        "viewers": STRESS_PLAYERS, "view_distance": args.view_distance, "seed": 984211,
+        "baseline": args.baseline, "samples": [], "rounds": [], "destination_chunks_x": [],
+        "timing": "monotonic client send to decoded packet, including scheduling and TCP",
+    }
+    cells, rooms = {}, {}
+    for i in range(STRESS_PLAYERS):
+        y = stress_floor(i)
+        rooms[y] = list(mining_sites(y + 1))
+        cells[8, y + 1, 8] = air
+        commands = [f"fill 5 {y} 5 11 {y+1} 11 minecraft:air"]
+        verify = f"execute if block 8 {y+1} 8 minecraft:air"
+        for wall, ore, _ in rooms[y]:
+            cells[wall], cells[ore] = stone, diamond
+            xyz = " ".join(map(str, ore))
+            commands.append(f"setblock {xyz} minecraft:diamond_ore")
+            verify += f" if block {xyz} minecraft:diamond_ore"
+        marker = f"STRESS_ROOM_{i}_READY"
+        console("\n".join(commands + [verify + " run say " + marker]))
+        assert any(marker in line for line in lines), marker
+
+    for i in range(STRESS_PLAYERS):
+        bots.append(Bot(port, f"Stress{i}", meta, args.view_distance, MiningProbe(cells), stress=True))
+    floors = {b: stress_floor(i) for i, b in enumerate(bots)}
+    until(lambda: all(b.samples and not b.loading for b in bots), bots, timeout=120)
+    for b in bots:
+        for pos, expected in cells.items():
+            assert [s for _, s, _ in b.mining.events[pos]] == [expected if args.baseline else stone], (b.name, pos)
+    result["checks"].append("all 20 clients decoded all 500 initial room cells")
+    checkpoint("join", trial, console, lines, run)
+    until(lambda: all(len(b.visited_chunks) >= (2 * args.view_distance - 1) ** 2 for b in bots), bots, timeout=120)
+    time.sleep(6)
+    checkpoint("idle", trial, console, lines, run)
+
+    for stage in range(4):
+        miners, walkers, travelers, observers = stress_groups(bots, stage)
+        label = f"mixed_{stage + 1}"
+        origin = 512 * (stage + 1) + 0.5
+        setup = {b: (8.5, floors[b], 8.5) for b in miners}
+        setup.update({b: (origin, 80, 2.5 + 2 * i) for i, b in enumerate(walkers)})
+        setup.update({b: (8.5, 80, 8.5) for b in observers + travelers})
+        console("\n".join(f"tp {b.name} {x} {y} {z}" for b, (x, y, z) in setup.items()))
+        until(lambda: all(b.position == pos for b, pos in setup.items())
+              and all(b.mining.latest((8, floors[b] + 1, 8)) == air for b in miners)
+              and all((int(origin) // 16, 0) in b.visited_chunks for b in walkers), bots, timeout=90)
+        summary = {"miners": [b.name for b in miners], "teleports": [], "observer_updates": []}
+        trial["rounds"].append(summary)
+        walls = [wall for b in miners for wall, _, _ in rooms[floors[b]]]
+        started = time.monotonic()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            walking = pool.submit(walk, walkers, origin)
+            for index in range(12):
+                burst = time.monotonic()
+                sequence = index + 1
+                actions = []
+                for b in miners:
+                    wall, ore, face = rooms[floors[b]][index]
+                    assert b.mining.latest(wall) == stone
+                    assert [s for _, s, _ in b.mining.events[ore]] == [diamond if args.baseline else stone], (b.name, ore)
+                    actions.append((b, wall, ore, start_mining(b, wall, face, sequence)))
+
+                if index % 4 == 0:
+                    cx = -32 * (stage * 3 + index // 4 + 1)
+                    trial["destination_chunks_x"].append(cx)
+                    assert all((cx, 0) not in b.visited_chunks for b in travelers)
+                    launch = time.monotonic()
+                    console("\n".join(f"tp {b.name} {cx * 16 + 0.5} 80 8.5" for b in travelers))
+                    until(lambda: all(b.position == (cx * 16 + 0.5, 80, 8.5) and (cx, 0) in b.visited_chunks
+                                      for b in travelers), bots, timeout=90)
+                    summary["teleports"].append([round(1000 * (b.chunk_arrivals[cx, 0] - launch), 3) for b in travelers])
+
+                until(lambda: all(sequence in b.mining.acks and b.mining.latest(wall) == air
+                                  and b.mining.latest(ore) == diamond for b, wall, ore, _ in actions), bots, timeout=30)
+                for b, wall, ore, sent in actions:
+                    ack = b.mining.acks[sequence]
+                    opened = next(t for t, s, _ in b.mining.events[wall] if s == air)
+                    assert min(ack, opened) >= sent
+                    sample = {"miner": b.name, "sequence": sequence, "ack_ms": round(1000 * (ack - sent), 3),
+                              "open_ms": round(1000 * (opened - sent), 3)}
+                    if not args.baseline:
+                        revealed, source = next((t, k) for t, s, k in b.mining.events[ore] if s == diamond)
+                        assert revealed >= sent
+                        sample.update(reveal_ms=round(1000 * (revealed - sent), 3), source=source)
+                    trial["samples"].append(sample)
+                time.sleep(max(0, max(0.75, args.observe_seconds / 48) - (time.monotonic() - burst)))
+            summary["walk_seconds"] = round(walking.result() - started, 3)
+        summary["seconds"] = round(time.monotonic() - started, 3)
+        checkpoint(label, trial, console, lines, run)
+        end = origin + WALK_STEPS * 0.2
+        trial["destination_chunks_x"].append(int(end) // 16)
+        verify = "execute"
+        for lane, b in enumerate(walkers):
+            verify += f" positioned {end} 80 {2.5 + 2 * lane} if entity @a[name={b.name},distance=..0.1]"
+        marker = f"STRESS_WALK_{stage}_OK"
+        console(verify + " run say " + marker)
+        assert any(marker in line for line in lines), "Server did not accept all walk endpoints"
+        until(lambda: all((int(end) // 16 + args.view_distance, 0) in b.visited_chunks for b in walkers),
+              bots, timeout=60)
+        if args.baseline:
+            until(lambda: all(b.mining.latest(pos) == air for b in observers for pos in walls), bots)
+        for b in observers:
+            count = sum(b.mining.delta_counts[pos] for pos in walls)
+            summary["observer_updates"].append(count)
+            if not args.baseline:
+                assert count == 0, (b.name, count)
+        if not args.baseline:
+            for b in bots:
+                check_private_rooms(b.mining, floors[b], stone)
+
+    time.sleep(6)
+    checkpoint("settled", trial, console, lines, run)
+    for b in bots:
+        b.check()
+        assert b.keepalives
+        if not args.baseline:
+            check_private_rooms(b.mining, floors[b], stone)
+    assert not any("moved too quickly!" in line or "moved wrongly!" in line for line in lines)
+    result["checks"].append("all 20 players mined 12 walls, walked 36 blocks, teleported to three fresh chunks and observed")
+    result["checks"].append("control observers saw all openings" if args.baseline else
+                            "no other room air, ore, openings or monitored edit coordinates exposed")
+    for metric in (["ack_ms", "open_ms"] if args.baseline else ["ack_ms", "open_ms", "reveal_ms"]):
+        values = sorted(sample[metric] for sample in trial["samples"])
+        trial[metric] = {f"p{p}": values[math.ceil(len(values) * p / 100) - 1] for p in (50, 95, 99, 100)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--accept-eula", required=True, action="store_true",
@@ -615,6 +793,7 @@ def main():
     parser.add_argument("--artifact", type=Path, help="Optional production artifact, e.g. a recorded pre-fix JAR for RED verification")
     parser.add_argument("--development-denial", action="store_true", help="Negative control: verify isolated development mode still denies outside clients")
     trials = parser.add_mutually_exclusive_group()
+    trials.add_argument("--stress", action="store_true", help="20 clients rotate through four concurrent roles on flat terrain")
     trials.add_argument("--trial-viewers", type=int, choices=(2, 4, 8), help="Separate travel and return trial")
     trials.add_argument("--mining-viewers", type=int, choices=(2, 4, 8),
                         help="One distant observer plus creative miners, 24 actions each over at least --observe-seconds")
@@ -628,6 +807,7 @@ def main():
     load_test = args.trial_viewers or args.mining_viewers
     if args.natural and not load_test:
         parser.error("--natural requires a travel or mining trial")
+    load_test = load_test or args.stress
     if (args.baseline and not load_test) or (load_test and args.development_denial):
         parser.error("Baseline requires a load trial and trials exclude the development denial control")
     distance = args.view_distance if load_test else 2
@@ -652,7 +832,7 @@ def main():
     (run / "server.properties").write_text(
         f"use-native-transport=false\nserver-ip=127.0.0.1\nserver-port={port}\nonline-mode=false\nenforce-secure-profile=false\n"
         f"level-type=minecraft:{terrain}\nlevel-seed=984211\ngamemode=creative\nview-distance={distance}\nsimulation-distance=2\n"
-        "spawn-protection=0\nmax-players=10\nallow-flight=true\nnetwork-compression-threshold=256\nwhite-list=false\n"
+        f"spawn-protection=0\nmax-players={STRESS_PLAYERS if args.stress else 10}\nallow-flight=true\nnetwork-compression-threshold=256\nwhite-list=false\n"
         "enable-query=false\nenable-rcon=false\naccepts-transfers=false\n"
         "resource-pack=https://example.invalid/blindstone-fixture.zip\nrequire-resource-pack=false\n"
         "bug-report-link=https://example.invalid/bugs\n"
@@ -718,7 +898,9 @@ def main():
                 console(f"fill 2 3 2 14 {8 * (args.mining_viewers - 1) + 3} 14 minecraft:stone")
             else:
                 console("fill 6 19 6 10 24 10 minecraft:stone")
-        if args.mining_viewers:
+        if args.stress:
+            stress_trial(args, port, meta, run, result, bots, console, lines)
+        elif args.mining_viewers:
             mining_trial(args, port, meta, run, result, bots, console, lines)
         elif args.trial_viewers:
             result["trial"] = trial = {"viewers": args.trial_viewers, "view_distance": distance,
@@ -868,7 +1050,7 @@ def main():
             process.stdin.write("stop\n")
             process.stdin.flush()
             try:
-                process.wait(timeout=120 if args.natural else 20)
+                process.wait(timeout=120 if args.natural or args.stress else 20)
             except subprocess.TimeoutExpired:
                 process.terminate()
                 process.wait(timeout=10)

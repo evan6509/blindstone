@@ -17,6 +17,7 @@ public final class TerrainBoundary {
         final java.util.BitSet dirty = new java.util.BitSet(256);
         Entry() { dirty.set(0, 256); }
     }
+    public static void clear() { CACHE.clear(); }
     private TerrainBoundary() { }
 
     public static void invalidate(LevelChunk chunk, int x, int z) {
