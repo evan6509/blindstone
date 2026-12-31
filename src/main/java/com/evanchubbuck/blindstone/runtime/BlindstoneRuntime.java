@@ -203,7 +203,8 @@ public final class BlindstoneRuntime {
                 || packet instanceof ClientboundStartConfigurationPacket)
             throw new IllegalStateException("Cannot defer a player or protocol transition with chunk data");
         if(packet instanceof ClientboundForgetLevelChunkPacket) {
-            if(seenPayload) throw new IllegalStateException("Chunk forget inside deferred world data");
+            if (seenPayload)
+                throw new IllegalStateException("Unsupported state transition inside chunk delivery (chunk forget must precede world data)");
             return false;
         }
         return seenPayload || !(packet instanceof ClientboundLightUpdatePacket);
